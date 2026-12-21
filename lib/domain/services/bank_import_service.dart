@@ -68,6 +68,38 @@ class BankImportColumnMap {
 
 /// Parses bank statement files (CSV, Excel) into [BankTransaction] list.
 class BankImportService {
+  /// Синонимы кодов валют в банковских выписках → буквенный ISO 4217.
+  /// Те же правила на сервере: `private.normalize_statement_currency`
+  /// (миграция 094) — держите списки одинаковыми.
+  static const Map<String, String> currencySynonyms = {
+    // Рубль: устаревший буквенный код (до 1998 г.) и цифровые коды.
+    'RUR': 'RUB',
+    '810': 'RUB',
+    '643': 'RUB',
+    '840': 'USD',
+    '978': 'EUR',
+    '860': 'UZS',
+    '398': 'KZT',
+    '417': 'KGS',
+    '972': 'TJS',
+    '949': 'TRY',
+    '784': 'AED',
+    '156': 'CNY',
+    '826': 'GBP',
+  };
+
+  /// Код валюты из ячейки выписки → буквенный ISO-код в верхнем регистре
+  /// (`' rur '` → `RUB`, `'840'` → `USD`, `'usd'` → `USD`).
+  ///
+  /// Пустая ячейка (или колонки валюты нет) → `''`: «не указана», сервер
+  /// возьмёт валюту выбранного счёта. Раньше здесь подставлялся `'RUB'`,
+  /// и импорт на USD/UZS-счёт отклонялся сервером.
+  static String normalizeCurrency(String? raw) {
+    final code = (raw ?? '').trim().toUpperCase();
+    if (code.isEmpty) return '';
+    return currencySynonyms[code] ?? code;
+  }
+
   /// Parse CSV text. Delimiter auto-detected (; or ,).
   List<BankTransaction> parseCsv(String text, {String? bankName}) {
     final lines = text.split(RegExp(r'\r?\n')).where((l) => l.trim().isNotEmpty).toList();
@@ -128,9 +160,11 @@ class BankImportService {
     final counterparty = map.counterpartyCol != null && map.counterpartyCol! < row.length
         ? row[map.counterpartyCol!].trim()
         : null;
-    final currency = map.currencyCol != null && map.currencyCol! < row.length
-        ? row[map.currencyCol!].trim()
-        : 'RUB';
+    final currency = normalizeCurrency(
+      map.currencyCol != null && map.currencyCol! < row.length
+          ? row[map.currencyCol!]
+          : null,
+    );
 
     final date = _parseDate(dateStr);
     if (date == null) return null;
@@ -143,7 +177,7 @@ class BankImportService {
     return BankTransaction(
       date: date,
       amount: amount,
-      currency: currency.isEmpty ? 'RUB' : currency,
+      currency: currency,
       description: desc.isEmpty ? 'Банковская операция' : desc,
       isCredit: isCredit,
       counterpartyRaw: counterparty?.isEmpty == true ? null : counterparty,

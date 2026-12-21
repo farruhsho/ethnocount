@@ -133,7 +133,7 @@ class _AmlControlPanelState extends State<_AmlControlPanel> {
           for (final c in available)
             SimpleDialogOption(
               onPressed: () => Navigator.pop(ctx, c),
-              child: Text('${CurrencyUtils.flag(c)}  $c'),
+              child: Text(CurrencyUtils.withFlag(c, c, separator: '  ')),
             ),
         ],
       ),
@@ -381,7 +381,7 @@ class _ThresholdCard extends StatelessWidget {
           Row(
             children: [
               Text(
-                '${CurrencyUtils.flag(row.currency)}  ${row.currency}',
+                CurrencyUtils.withFlag(row.currency, row.currency, separator: '  '),
                 style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
               ),
               const Spacer(),

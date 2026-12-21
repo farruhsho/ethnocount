@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:ethnocount/core/constants/app_colors.dart';
 import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/domain/entities/client.dart';
+import 'package:ethnocount/presentation/clients/widgets/create_client_form.dart';
 
 /// Compact client row from `clients-desktop` reference: gradient avatar
 /// with initials, code-pill (CNT-XXXX) + name, phone or sub line, primary
@@ -154,7 +155,7 @@ class ClientListRow extends StatelessWidget {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          client.phone.isEmpty ? '—' : client.phone,
+                          client.phone.isEmpty ? '—' : displayClientPhone(client.phone),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: GoogleFonts.jetBrainsMono(

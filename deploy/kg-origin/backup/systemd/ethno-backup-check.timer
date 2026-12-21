@@ -1,0 +1,10 @@
+[Unit]
+Description=EthnoLogistics: проверка архива WAL и свежести бэкапа (расписание, время UTC; Бишкек = UTC+6)
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

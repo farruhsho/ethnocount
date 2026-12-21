@@ -8,16 +8,12 @@ import 'package:ethnocount/core/constants/app_colors.dart';
 import 'package:ethnocount/core/constants/app_spacing.dart';
 import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/core/extensions/context_x.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/utils/branch_access.dart';
-import 'package:ethnocount/core/utils/currency_tier.dart';
 import 'package:ethnocount/core/utils/currency_utils.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
 import 'package:ethnocount/domain/entities/branch.dart';
 import 'package:ethnocount/domain/entities/branch_account.dart';
 import 'package:ethnocount/domain/entities/enums.dart';
 import 'package:ethnocount/domain/repositories/branch_repository.dart';
-import 'package:ethnocount/domain/repositories/exchange_rate_repository.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 import 'package:ethnocount/presentation/settings/bloc/user_prefs_cubit.dart';
@@ -31,6 +27,13 @@ import 'package:ethnocount/presentation/transfers/widgets/mobile_route_picker.da
 import 'package:ethnocount/presentation/transfers/widgets/mobile_step_indicator.dart';
 import 'package:ethnocount/presentation/transfers/widgets/route_map_header.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_top_chrome.dart';
+import 'package:ethnocount/core/theme/app_theme.dart';
+import 'package:ethnocount/domain/services/transfer_quote.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit_style.dart';
+import 'package:ethnocount/presentation/transfers/widgets/payout_account_picker.dart' show accountLabel;
+import 'package:ethnocount/presentation/transfers/widgets/transfer_commission_input.dart';
+import 'package:ethnocount/presentation/transfers/widgets/transfer_rates.dart';
 import 'package:uuid/uuid.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -44,9 +47,36 @@ class CreateTransferPage extends StatefulWidget {
 
 class _CreateTransferPageState extends State<CreateTransferPage> {
   final _formKey = GlobalKey<FormState>();
-  final _amountController = TextEditingController();
-  final _commissionValueController = TextEditingController(text: '0');
-  final _exchangeRateController = TextEditingController(text: '1.0');
+  /// Сумма: [MoneyEditingController] — разряды, «,» → «.», значение в
+  /// [Decimal] без потери копеек.
+  final _amountController = MoneyEditingController();
+
+  /// Значение комиссии (процент или сумма). Пусто = 0.
+  final _commissionValueController = MoneyEditingController();
+
+  /// Курс в нотации «1 сильная = X слабой» (RateField). Множитель для RPC
+  /// берётся из [_rate] (`rate.multiplier(from, to)`).
+  final _rateCtrl = TextEditingController();
+  Rate? _rate;
+
+  /// Курс справочника для пары (подсказка и отклонение в RateField).
+  Rate? _refRate;
+  String? _refKey;
+
+  /// Множитель «валюта комиссии → валюта перевода» из справочника.
+  Decimal? _commissionFx;
+  String? _fxKey;
+  bool _commissionFxPending = false;
+
+  /// Оператор отметил «Курс подтверждаю» (курс отличается от справочника).
+  bool _rateConfirmed = false;
+
+  /// Ошибка проведения (сервер или проверка) — баннер у кнопки.
+  Object? _submitError;
+
+  /// Событие создания отправлено в блок — ждём его success/error
+  /// (TransferBloc глобальный: чужие ошибки потока сюда не относятся).
+  bool _awaitingCreate = false;
   final _senderNameCtrl = TextEditingController();
   final _senderPhoneCtrl = TextEditingController();
   final _senderInfoCtrl = TextEditingController();
@@ -55,72 +85,163 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   final _receiverInfoCtrl = TextEditingController();
   final _descriptionCtrl = TextEditingController();
 
-  /// Clears "0" / "0.0" placeholder when field receives focus.
-  void _smartClear(TextEditingController ctrl) {
-    final t = ctrl.text.trim();
-    if (t == '0' || t == '0.0' || t == '0.00' || t == '1.0') {
-      ctrl.clear();
-    }
-  }
-
-  void _restoreDefault(TextEditingController ctrl, String def) {
-    if (ctrl.text.trim().isEmpty) ctrl.text = def;
-  }
-
-  /// Tier-based котировки вынесены в [CurrencyTier]. Локальные обёртки
-  /// сохранены для краткости вызовов внутри этого файла.
-  (String, String)? _quotePair(String from, String to) =>
-      CurrencyTier.quotePair(from, to);
-
-  double _multiplierFromInput(double input, String from, String to) =>
-      CurrencyTier.multiplierFromInput(input, from, to);
-
-  String _rateLabel(String from, String to) =>
-      CurrencyTier.rateLabel(from, to);
-
-  String _rateHint(String from, String to) {
-    final pair = CurrencyTier.quotePair(from, to);
-    if (pair == null) return '1.0';
-    final (strong, weak) = pair;
-    // Подсказки по типичным актуальным курсам (обновлять не критично —
-    // оператор вводит фактический).
-    final key = '$strong/$weak';
-    return const {
-      'USD/UZS': '12780',
-      'USD/RUB': '92',
-      'USD/KZT': '522',
-      'USD/KGS': '88',
-      'USD/TJS': '11',
-      'USD/TRY': '34',
-      'USD/CNY': '7.2',
-      'USD/AED': '3.67',
-      'EUR/USD': '1.085',
-      'EUR/UZS': '13800',
-      'EUR/RUB': '100',
-      'GBP/USD': '1.27',
-      'CNY/UZS': '1770',
-      'CNY/RUB': '12.7',
-      'RUB/UZS': '138',      // «1 RUB = 138 UZS» — частая пара
-      'RUB/KGS': '0.96',
-      'RUB/KZT': '5.7',
-      'KZT/UZS': '25.5',
-      'KZT/KGS': '0.17',
-      'KGS/UZS': '143',
-      'TRY/UZS': '375',
-    }[key] ??
-        '1.0';
-  }
-
-  /// Сбрасывает поле курса при смене валюты, чтобы пользователь не оставил
-  /// устаревшее число от предыдущей пары.
+  /// Сбрасывает курс при смене пары валют: прежнее число не имеет смысла.
+  /// Курс справочника подставится заново ([_syncRates]).
   void _resetRateInput() {
-    if (_toCurrency == _transferCurrency) {
-      _exchangeRateController.text = '1.0';
-    } else {
-      _exchangeRateController.text = '';
-    }
-    _exchangeRateError = null;
+    _rate = null;
+    _rateConfirmed = false;
+    _rateCtrl.clear();
+    _refKey = null;
   }
+
+  // ─────────────────────── Расчёт (TransferQuote) ───────────────────────
+
+  static Decimal _dec(num v) => Decimal.tryParse(v.toString()) ?? Decimal.zero;
+
+  Branch? _branchById(String? id) =>
+      id == null ? null : _allBranches.where((b) => b.id == id).firstOrNull;
+
+  List<String> _receiverCurrencies(Branch? toBranch) {
+    final list = List<String>.from(_availableCurrencies(branch: toBranch));
+    if (_toCurrency.isNotEmpty && !list.contains(_toCurrency)) {
+      list.insert(0, _toCurrency);
+    }
+    return list;
+  }
+
+  /// Валюта комиссии, в которой её посчитает сервер: «на отдельный счёт» —
+  /// валюта счёта комиссии; процент — валюта перевода; фикс. — выбранная.
+  String get _effectiveCommissionCurrency {
+    final cur = _transferCurrency.isEmpty ? 'USD' : _transferCurrency;
+    if (_commissionMode == CommissionMode.fromAccount) {
+      final acc = _fromAccounts.where((a) => a.id == _commissionAccountId).firstOrNull;
+      return acc?.currency ?? cur;
+    }
+    if (_commissionType == CommissionType.percentage) return cur;
+    return _commissionCurrency.isEmpty ? cur : _commissionCurrency;
+  }
+
+  /// Единый расчёт формы: комиссия, к списанию, «получит», проверки.
+  /// [balance] — остаток счёта списания (для «Недостаточно средств»).
+  TransferQuote _quote({double? balance}) {
+    final cur = _transferCurrency.isEmpty ? 'USD' : _transferCurrency;
+    return TransferQuote.compute(
+      amount: _amountController.decimal ?? Decimal.zero,
+      currency: cur,
+      toCurrency: _toCurrency.isEmpty ? cur : _toCurrency,
+      rate: _rate,
+      commissionType: _commissionType,
+      commissionValue: _commissionValueController.decimal ?? Decimal.zero,
+      commissionCurrency: _effectiveCommissionCurrency,
+      commissionMode: _commissionMode,
+      commissionFxRate: _commissionFx,
+      available: _fromAccountId == null || balance == null ? null : _dec(balance),
+    );
+  }
+
+  double _balanceOf(String? accountId) {
+    if (accountId == null) return 0;
+    return (context.read<DashboardBloc>().state.accountBalances[accountId] ?? 0).toDouble();
+  }
+
+  static double _receivedForDisplay(TransferQuote q) {
+    final v = q.receiverGetsConverted?.toDouble() ?? 0;
+    return v < 0 ? 0 : v;
+  }
+
+  String get _commissionLabel => _commissionType == CommissionType.percentage
+      ? 'Комиссия (${_commissionValueController.text.isEmpty ? '0' : _commissionValueController.text}%)'
+      : 'Комиссия';
+
+  String get _commissionPayerLabel => switch (_commissionMode) {
+        CommissionMode.fromTransfer => 'удерживается из перевода',
+        CommissionMode.fromAccount => 'на отдельный счёт',
+        CommissionMode.fromSender => 'платит отправитель',
+        CommissionMode.toReceiver => 'получатель',
+      };
+
+  static String _quoteText(Rate r, String from, String to) {
+    try {
+      final (base, quote) = Rate.orientation(from, to);
+      return Rate.quoted(from: from, to: to, value: r.valueIn(base, quote)).inputText;
+    } on ArgumentError {
+      return '';
+    }
+  }
+
+  /// Курс отличается от справочника больше порога, а галочки нет.
+  bool get _rateNeedsConfirmation {
+    final r = _rate;
+    final ref = _refRate;
+    if (r == null || ref == null || _rateConfirmed) return false;
+    try {
+      return r.deviatesFrom(ref);
+    } on ArgumentError {
+      return false;
+    }
+  }
+
+  /// Подтягивает курс справочника для пары (подсказка, отклонение,
+  /// предзаполнение пустого поля) и множитель пересчёта комиссии.
+  /// Вызывается из build: синхронно только меняет ключи, загрузка — async.
+  void _scheduleRateSync() {
+    final cur = _transferCurrency.isEmpty ? 'USD' : _transferCurrency;
+    final toCur = _toCurrency.isEmpty ? cur : _toCurrency;
+    final pairKey = '$cur/$toCur';
+    if (_refKey != pairKey) {
+      _refKey = pairKey;
+      _refRate = null;
+      final stale = _rate;
+      if (stale != null) {
+        try {
+          stale.multiplier(cur, toCur);
+        } on ArgumentError {
+          // Курс от прежней пары — не годится.
+          _rate = null;
+          _rateConfirmed = false;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _refKey == pairKey) _rateCtrl.clear();
+          });
+        }
+      }
+      if (cur != toCur) {
+        TransferRates.reference(cur, toCur).then((r) {
+          if (!mounted || _refKey != pairKey) return;
+          setState(() => _refRate = r);
+          if (r == null) return;
+          // Предзаполняем курсом справочника, если оператор ничего не ввёл.
+          // После кадра — чтобы не столкнуться со сбросом поля RateField
+          // при смене пары.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _refKey != pairKey || _rateCtrl.text.trim().isNotEmpty) return;
+            final text = _quoteText(r, cur, toCur);
+            if (text.isEmpty) return;
+            setState(() {
+              _rateCtrl.text = text;
+              _rate = Rate.tryParseQuoted(text, from: cur, to: toCur);
+            });
+          });
+        });
+      }
+    }
+    final commCur = _effectiveCommissionCurrency;
+    final fxKey = '$commCur/$cur';
+    if (_fxKey != fxKey) {
+      _fxKey = fxKey;
+      _commissionFx = commCur == cur ? Decimal.one : null;
+      _commissionFxPending = commCur != cur;
+      if (commCur != cur) {
+        TransferRates.multiplier(commCur, cur).then((m) {
+          if (!mounted || _fxKey != fxKey) return;
+          setState(() {
+            _commissionFx = m;
+            _commissionFxPending = false;
+          });
+        });
+      }
+    }
+  }
+
   CommissionType _commissionType = CommissionType.fixed;
   CommissionMode _commissionMode = CommissionMode.fromTransfer;
   String _transferCurrency = 'USD';
@@ -138,15 +259,17 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   final _buyRateCtrl = TextEditingController();
   final _sellRateCtrl = TextEditingController();
 
-  /// Step index for the mobile+dark stepped flow (0 = amount, 1 = parties,
-  /// 2 = review). Ignored in legacy / desktop layouts.
+  /// Шаг пошагового сценария (ширина < 1200): 0 — сумма, 1 — стороны,
+  /// 2 — проверка. В широких раскладках не используется.
   int _mobileStep = 0;
   static const _mobileStepNames = ['Сумма и маршрут', 'Стороны', 'Проверка'];
+
+  /// Ширина колонки пошагового сценария на планшете.
+  static const double _stepperMaxWidth = 640;
 
   /// Ошибка недостатка средств — подсвечиваем поле суммы красным.
   String? _balanceError;
 
-  String? _exchangeRateError;
   String? _commissionError;
 
   /// Филиалы, к которым у пользователя есть доступ (для выбора отправителя).
@@ -225,7 +348,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
     _accountsSub?.cancel();
     _amountController.dispose();
     _commissionValueController.dispose();
-    _exchangeRateController.dispose();
+    _rateCtrl.dispose();
     _senderNameCtrl.dispose();
     _senderPhoneCtrl.dispose();
     _senderInfoCtrl.dispose();
@@ -261,7 +384,9 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   Widget build(BuildContext context) {
     return BlocConsumer<TransferBloc, TransferBlocState>(
       listener: (context, state) {
+        if (!_awaitingCreate) return;
         if (state.status == TransferBlocStatus.success) {
+          _awaitingCreate = false;
           // Минтуем новый идемпотентный ключ: текущий уже «израсходован»
           // успешным созданием, повторно использовать его нельзя (иначе
           // следующий перевод отобьётся сервером как дубль).
@@ -275,48 +400,43 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           context.go('/transfers');
         }
         if (state.status == TransferBlocStatus.error) {
+          _awaitingCreate = false;
           final msg = state.errorMessage ?? 'Ошибка';
-          final displayMsg = _formatInsufficientFundsError(msg);
+          final displayMsg = _formatInsufficientFundsError(msg, _transferCurrency);
+          // Ошибка — у кнопки «Провести» (FormErrorBanner), введённое не
+          // теряется; ключ идемпотентности тот же — повтор безопасен.
           setState(() {
+            _submitError = displayMsg;
             if (msg.toLowerCase().contains('insufficient') || msg.contains('недостаточно')) {
               _balanceError = displayMsg;
             }
           });
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                displayMsg,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              backgroundColor: Theme.of(context).colorScheme.error,
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 5),
-            ),
-          );
         }
       },
       builder: (context, state) {
         final isCreating =
             state.status == TransferBlocStatus.creating || _isSubmitting;
-        final isMobile = !context.isDesktop;
-        // Desktop hero is temporarily disabled on Flutter web: the
-        // Row(Expanded+SCSV) layout combined with multiple BlocBuilders
-        // listening to DashboardBloc causes `_debugDuringDeviceUpdate`
-        // mouse_tracker races during hover, which prevents layout from
-        // completing and leaves the page blank / un-hit-testable.
-        // Legacy `_buildDesktopForm` works fine until we redesign the
-        // hero with a single tight BlocBuilder + no nested SCSV+Row.
-        // Mobile hero stays on — it's single-column and stable.
-        final useHero =
-            context.isDesktop && context.isDark && !kIsWeb;
-        final useMobileHero = isMobile && context.isDark;
+        _scheduleRateSync();
+        // D5: раскладка выбирается ТОЛЬКО по ширине окна (не по теме):
+        //  • ≥ 1200 — широкий hero-экран (на web — классическая форма:
+        //    hero с Row(Expanded+SCSV) и несколькими BlocBuilder ловит
+        //    mouse_tracker `_debugDuringDeviceUpdate` при hover);
+        //  • < 1200 — пошаговый мобильный сценарий.
+        // Hero-раскладки нарисованы в dark-fintech палитре — в светлой теме
+        // они показываются в тёмной теме приложения (Theme(AppTheme.dark)),
+        // а не подменяются другой раскладкой.
+        final isWide = context.isDesktop;
+        final useHero = isWide && !kIsWeb;
+        final useMobileHero = !isWide;
         if (useHero) {
           final user = context.read<AuthBloc>().state.user;
           final fromBranch = _allBranches
               .where((b) => b.id == _fromBranchId)
               .cast<Branch?>()
               .firstWhere((_) => true, orElse: () => null);
-          return Scaffold(
+          return Theme(
+            data: AppTheme.dark,
+            child: Scaffold(
             backgroundColor: AppColors.darkBg,
             appBar: TransferTopChrome(
               operatorName: user?.displayName ?? '',
@@ -339,10 +459,14 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
                 ),
               ),
             ),
+          ),
           );
         }
         if (useMobileHero) {
-          return _buildMobileHeroScaffold(context, state, isCreating);
+          return Theme(
+            data: AppTheme.dark,
+            child: _buildMobileHeroScaffold(context, state, isCreating),
+          );
         }
         return Scaffold(
           appBar: AppBar(
@@ -351,20 +475,6 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
               icon: const Icon(AppIcons.arrow_back),
               onPressed: () => context.go('/transfers'),
             ),
-            actions: [
-              if (isMobile)
-                IconButton(
-                  tooltip: isCreating ? 'Обработка…' : 'Сохранить перевод',
-                  onPressed: isCreating ? null : () => _submit(context),
-                  icon: isCreating
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(AppIcons.check),
-                ),
-            ],
           ),
           body: Center(
             child: ConstrainedBox(
@@ -372,52 +482,12 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
               child: Form(
                 key: _formKey,
                 child: ListView(
-                  padding: EdgeInsets.fromLTRB(
-                    AppSpacing.lg,
-                    AppSpacing.lg,
-                    AppSpacing.lg,
-                    isMobile ? 96 : AppSpacing.lg,
-                  ),
-                  children: [
-                    if (context.isDesktop)
-                      _buildDesktopForm(context, state)
-                    else
-                      _buildMobileForm(context, state),
-                  ],
+                  padding: const EdgeInsets.all(AppSpacing.lg),
+                  children: [_buildDesktopForm(context, state)],
                 ),
               ),
             ),
           ),
-          bottomNavigationBar: isMobile
-              ? SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      AppSpacing.lg,
-                      AppSpacing.sm,
-                      AppSpacing.lg,
-                      AppSpacing.md,
-                    ),
-                    child: SizedBox(
-                      height: 48,
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: isCreating ? null : () => _submit(context),
-                        icon: isCreating
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                    strokeWidth: 2, color: Colors.white),
-                              )
-                            : const Icon(AppIcons.send),
-                        label: Text(
-                            isCreating ? 'Обработка…' : 'Создать перевод'),
-                      ),
-                    ),
-                  ),
-                )
-              : null,
         );
       },
     );
@@ -440,25 +510,11 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
         const SizedBox(height: AppSpacing.sectionGap),
         _buildPreview(),
         const SizedBox(height: AppSpacing.sectionGap),
+        if (_submitError != null) ...[
+          _buildSubmitErrorBanner(),
+          const SizedBox(height: AppSpacing.sm),
+        ],
         _buildSubmitButton(context, state),
-      ],
-    );
-  }
-
-  Widget _buildMobileForm(BuildContext context, TransferBlocState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildSenderSection(),
-        const SizedBox(height: AppSpacing.sectionGap),
-        _buildReceiverSection(),
-        const SizedBox(height: AppSpacing.sectionGap),
-        _buildDetailsSection(),
-        const SizedBox(height: AppSpacing.sectionGap),
-        _buildPreview(),
-        // На мобильной версии кнопка «Создать перевод» вынесена в
-        // bottomNavigationBar и в действие AppBar, поэтому встроенная
-        // кнопка тут не нужна.
       ],
     );
   }
@@ -499,7 +555,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
                   icon: AppIcons.tune,
                 ),
                 const SizedBox(height: 12),
-                _buildHeroCommissionAndDealer(),
+                _buildMoneyParams(),
                 const SizedBox(height: 28),
                 _HeroSectionHeading(
                   title: 'Стороны',
@@ -529,7 +585,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _buildPreview(),
+                _buildPreview(receipt: true),
                 const SizedBox(height: 16),
                 _buildHeroSubmitStack(context, state),
               ],
@@ -573,70 +629,34 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   Widget _buildHeroAmount() {
     return BlocBuilder<DashboardBloc, DashboardState>(
       builder: (context, dash) {
-        final balance = dash.accountBalances[_fromAccountId] ?? 0;
-        final fromBranch = _allBranches
-            .where((b) => b.id == _fromBranchId)
-            .cast<Branch?>()
-            .firstWhere((_) => true, orElse: () => null);
-        final toBranch = _allBranches
-            .where((b) => b.id == _toBranchId)
-            .cast<Branch?>()
-            .firstWhere((_) => true, orElse: () => null);
-        final amount = double.tryParse(_amountController.text) ?? 0;
-        final commissionValue =
-            double.tryParse(_commissionValueController.text) ?? 0;
-        final commission = _commissionType == CommissionType.percentage
-            ? amount * commissionValue / 100
-            : commissionValue;
-        final rate = _toCurrency == _transferCurrency
-            ? 1.0
-            : _multiplierFromInput(
-                double.tryParse(_exchangeRateController.text) ?? 1.0,
-                _transferCurrency,
-                _toCurrency,
-              );
-        final received = (amount - commission).clamp(0, double.infinity) * rate;
-        final totalDebit = _commissionMode == CommissionMode.fromSender
-            ? amount + commission
-            : amount;
-        final insufficient =
-            _fromAccountId != null && amount > 0 && totalDebit > balance;
-        final receiverBranch = toBranch;
-        final receiverCurrencies = receiverBranch?.supportedCurrencies != null &&
-                receiverBranch!.supportedCurrencies!.isNotEmpty
-            ? List<String>.from(receiverBranch.supportedCurrencies!)
-            : CurrencyUtils.supported;
-        if (!receiverCurrencies.contains(_toCurrency) &&
-            _toCurrency.isNotEmpty) {
-          receiverCurrencies.insert(0, _toCurrency);
-        }
-
-        final commLabel = _commissionType == CommissionType.percentage
-            ? 'Комиссия (${_commissionValueController.text.isEmpty ? '0' : _commissionValueController.text}%)'
-            : 'Комиссия';
-
+        final balance = (dash.accountBalances[_fromAccountId] ?? 0).toDouble();
+        final fromBranch = _branchById(_fromBranchId);
+        final toBranch = _branchById(_toBranchId);
+        final q = _quote(balance: balance);
         return HeroAmountSection(
           amountController: _amountController,
-          fromCurrency:
-              _transferCurrency.isEmpty ? 'USD' : _transferCurrency,
-          toCurrency: _toCurrency.isEmpty ? _transferCurrency : _toCurrency,
+          fromCurrency: q.currency,
+          toCurrency: q.toCurrency,
           fromBranchCode: fromBranch?.code ?? '',
           toBranchCode: toBranch?.code ?? '',
-          received: received.toDouble(),
-          balance: balance.toDouble(),
-          insufficient: insufficient,
-          rate: rate,
-          commissionLabel: commLabel,
-          commission: commission,
-          commissionCurrency:
-              _commissionCurrency.isEmpty ? _transferCurrency : _commissionCurrency,
-          totalDebit: totalDebit,
-          onAmountChanged: (_) => setState(() => _balanceError = null),
+          received: _receivedForDisplay(q),
+          balance: balance,
+          insufficient:
+              _fromAccountId != null && q.has(TransferQuoteIssue.insufficientFunds),
+          rate: q.multiplier?.toDouble() ?? 0,
+          commissionLabel: _commissionLabel,
+          commission: q.commission.toDouble(),
+          commissionCurrency: q.commission.currency,
+          totalDebit: q.totalDebit.toDouble(),
+          onAmountChanged: (_) => setState(() {
+            _balanceError = null;
+            _submitError = null;
+          }),
           onChangeToCurrency: (v) => setState(() {
             _toCurrency = v;
             _resetRateInput();
           }),
-          toCurrencyOptions: receiverCurrencies,
+          toCurrencyOptions: _receiverCurrencies(toBranch),
         );
       },
     );
@@ -670,44 +690,115 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
     );
   }
 
-  Widget _buildHeroCommissionAndDealer() {
-    final fromBranch = _allBranches
-        .where((b) => b.id == _fromBranchId)
-        .cast<Branch?>()
-        .firstWhere((_) => true, orElse: () => null);
-    final senderCurrencies = _availableCurrencies(branch: fromBranch);
+  /// Курс (если валюты разные), комиссия, кто платит, счёт комиссии и
+  /// дилерский режим — один блок для всех раскладок.
+  Widget _buildMoneyParams() {
+    final senderCurrencies = _availableCurrencies(branch: _branchById(_fromBranchId));
+    final cur = _transferCurrency.isEmpty ? 'USD' : _transferCurrency;
+    final toCur = _toCurrency.isEmpty ? cur : _toCurrency;
+    final q = _quote();
+    String? commissionIssue = _commissionError;
+    for (final issue in const [
+      TransferQuoteIssue.commissionNegative,
+      TransferQuoteIssue.commissionPercentOutOfRange,
+      TransferQuoteIssue.commissionFxMissing,
+      TransferQuoteIssue.commissionPercentForeignAccount,
+      TransferQuoteIssue.commissionTooBig,
+    ]) {
+      // Курс пересчёта комиссии ещё грузится — не пугаем ошибкой.
+      if (issue == TransferQuoteIssue.commissionFxMissing && _commissionFxPending) continue;
+      if (q.has(issue)) {
+        commissionIssue ??= q.describe(issue);
+      }
+    }
+    final commissionAccount =
+        _fromAccounts.where((a) => a.id == _commissionAccountId).firstOrNull;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _CommissionBlock(
+        if (cur != toCur) ...[
+          RateField(
+            controller: _rateCtrl,
+            from: cur,
+            to: toCur,
+            reference: _refRate,
+            enabled: !_isSubmitting,
+            onChanged: (r) => setState(() {
+              _rate = r;
+              _submitError = null;
+            }),
+            onConfirmationChanged: (v) => setState(() => _rateConfirmed = v),
+          ),
+          const SizedBox(height: AppSpacing.md),
+        ],
+        TransferCommissionInput(
           type: _commissionType,
-          onTypeChanged: (t) => setState(() => _commissionType = t),
-          valueController: _commissionValueController,
-          onValueTap: () => _smartClear(_commissionValueController),
-          onValueChange: () => setState(() => _commissionError = null),
-          onValueBlur: () => _restoreDefault(_commissionValueController, '0'),
-          currency: _commissionCurrency,
+          onTypeChanged: (t) => setState(() {
+            _commissionType = t;
+            _commissionError = null;
+          }),
+          controller: _commissionValueController,
+          currency: _effectiveCommissionCurrency,
           currencies: senderCurrencies,
-          onCurrencyChanged: (v) =>
-              setState(() => _commissionCurrency = v),
-          transferCurrency: _transferCurrency,
-          errorText: _commissionError,
-          isFromAccountMode: _commissionMode == CommissionMode.fromAccount,
+          onCurrencyChanged: _commissionMode == CommissionMode.fromAccount
+              ? null
+              : (v) => setState(() {
+                    _commissionCurrency = v;
+                    _commissionError = null;
+                  }),
+          errorText: commissionIssue,
+          enabled: !_isSubmitting,
+          onChanged: (_) => setState(() {
+            _commissionError = null;
+            _submitError = null;
+          }),
         ),
-        const SizedBox(height: 10),
-        _CommissionModePicker(
+        const SizedBox(height: AppSpacing.sm),
+        CommissionModePicker(
           mode: _commissionMode,
-          onChanged: (m) {
-            setState(() {
-              _commissionMode = m;
-              if (m != CommissionMode.fromAccount) {
-                _commissionAccountId = null;
-              }
-            });
-          },
+          enabled: !_isSubmitting,
+          onChanged: (m) => setState(() {
+            _commissionMode = m;
+            _commissionError = null;
+            if (m != CommissionMode.fromAccount) _commissionAccountId = null;
+          }),
         ),
-        const SizedBox(height: 12),
-        _DealerModeBlock(
+        if (_commissionMode == CommissionMode.fromAccount) ...[
+          const SizedBox(height: AppSpacing.sm),
+          DropdownButtonFormField<String>(
+            key: ValueKey('commission-acc-${commissionAccount?.id}-${_fromAccounts.length}'),
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Счёт для зачисления комиссии',
+              helperText: 'Комиссия будет добавлена на этот счёт как доход',
+              helperMaxLines: 2,
+              border: OutlineInputBorder(),
+              prefixIcon: Icon(AppIcons.account_balance, size: 18),
+              isDense: true,
+            ),
+            initialValue: commissionAccount?.id,
+            validator: (v) => v == null ? 'Выберите счёт для зачисления комиссии' : null,
+            items: _fromAccounts
+                .map((a) => DropdownMenuItem(
+                      value: a.id,
+                      child: Text(
+                        CurrencyUtils.withFlag(a.currency, accountLabel(a)),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ))
+                .toList(),
+            onChanged: _isSubmitting
+                ? null
+                : (v) => setState(() {
+                      _commissionAccountId = v;
+                      _commissionError = null;
+                      final acc = _fromAccounts.where((a) => a.id == v).firstOrNull;
+                      if (acc != null) _commissionCurrency = acc.currency;
+                    }),
+          ),
+        ],
+        const SizedBox(height: AppSpacing.md),
+        DealerModeSection(
           enabled: _dealerMode,
           onToggle: (v) => setState(() {
             _dealerMode = v;
@@ -717,12 +808,12 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
             }
           }),
           baseCurrency: _baseCurrency,
-          sourceCurrency: _transferCurrency,
+          sourceCurrency: cur,
           onBaseChanged: (v) => setState(() => _baseCurrency = v),
-          buyCtrl: _buyRateCtrl,
-          sellCtrl: _sellRateCtrl,
-          onRateChanged: () => setState(() {}),
-          spreadPreview: _dealerSpreadPreview,
+          buyController: _buyRateCtrl,
+          sellController: _sellRateCtrl,
+          onRatesChanged: () => setState(() {}),
+          spreadProfit: _dealerSpreadPreview,
         ),
       ],
     );
@@ -801,10 +892,14 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   }
 
   Widget _buildHeroSubmitStack(BuildContext context, TransferBlocState state) {
-    final isCreating = state.status == TransferBlocStatus.creating;
+    final isCreating = state.status == TransferBlocStatus.creating || _isSubmitting;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_submitError != null) ...[
+          _buildSubmitErrorBanner(),
+          const SizedBox(height: 10),
+        ],
         _GradientPrimaryButton(
           label: isCreating ? 'Обработка…' : 'Создать перевод',
           icon: AppIcons.send,
@@ -859,7 +954,11 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
             if (_mobileStep == 0) {
               context.go('/transfers');
             } else {
-              setState(() => _mobileStep -= 1);
+              setState(() {
+                _mobileStep -= 1;
+                // Поле курса пересоздаётся без галочки — подтверждаем заново.
+                if (_mobileStep == 0) _rateConfirmed = false;
+              });
             }
           },
         ),
@@ -895,32 +994,46 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           ),
         ],
       ),
+      // Пошаговый сценарий работает на всех ширинах < 1200 (D5): на
+      // планшете колонка ограничена, чтобы поля не растягивались.
       body: Form(
         key: _formKey,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
-              child: MobileStepIndicator(
-                current: _mobileStep,
-                total: 3,
-                showLabel: false,
-              ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: _stepperMaxWidth),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+                  child: MobileStepIndicator(
+                    current: _mobileStep,
+                    total: 3,
+                    showLabel: false,
+                  ),
+                ),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
+                    child: _buildMobileHeroStepBody(context, state),
+                  ),
+                ),
+              ],
             ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
-                child: _buildMobileHeroStepBody(context, state),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
       bottomNavigationBar: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(18, 8, 18, 14),
-          child: _buildMobileStepCta(context, state, isCreating),
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          heightFactor: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: _stepperMaxWidth),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 14),
+              child: _buildMobileStepCta(context, state, isCreating),
+            ),
+          ),
         ),
       ),
     );
@@ -949,41 +1062,10 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
         final allTo = _allBranches.isNotEmpty ? _allBranches : dash.branches;
         final isAccountant =
             user != null && !user.role.isAdminOrCreator;
-        final balance = dash.accountBalances[_fromAccountId] ?? 0;
-        final amount = double.tryParse(_amountController.text) ?? 0;
-        final commissionValue =
-            double.tryParse(_commissionValueController.text) ?? 0;
-        final commission = _commissionType == CommissionType.percentage
-            ? amount * commissionValue / 100
-            : commissionValue;
-        final rate = _toCurrency == _transferCurrency
-            ? 1.0
-            : _multiplierFromInput(
-                double.tryParse(_exchangeRateController.text) ?? 1.0,
-                _transferCurrency,
-                _toCurrency,
-              );
-        final received =
-            (amount - commission).clamp(0, double.infinity) * rate;
-        final totalDebit = _commissionMode == CommissionMode.fromSender
-            ? amount + commission
-            : amount;
-        final insufficient =
-            _fromAccountId != null && amount > 0 && totalDebit > balance;
-        final fromBranch = _allBranches
-            .where((b) => b.id == _fromBranchId)
-            .cast<Branch?>()
-            .firstWhere((_) => true, orElse: () => null);
-        final receiverCurrencies = _availableCurrencies(
-                branch: _allBranches
-                    .where((b) => b.id == _toBranchId)
-                    .cast<Branch?>()
-                    .firstWhere((_) => true, orElse: () => null))
-            .toList();
-        if (!receiverCurrencies.contains(_toCurrency) &&
-            _toCurrency.isNotEmpty) {
-          receiverCurrencies.insert(0, _toCurrency);
-        }
+        final balance = (dash.accountBalances[_fromAccountId] ?? 0).toDouble();
+        final q = _quote(balance: balance);
+        final fromBranch = _branchById(_fromBranchId);
+        final receiverCurrencies = _receiverCurrencies(_branchById(_toBranchId));
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1006,38 +1088,44 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
             const SizedBox(height: 14),
             MobileHeroAmount(
               amountController: _amountController,
-              fromCurrency: _transferCurrency.isEmpty ? 'USD' : _transferCurrency,
-              toCurrency: _toCurrency.isEmpty ? _transferCurrency : _toCurrency,
-              balance: balance.toDouble(),
-              received: received.toDouble(),
-              insufficient: insufficient,
-              rate: rate,
+              fromCurrency: q.currency,
+              toCurrency: q.toCurrency,
+              balance: balance,
+              received: _receivedForDisplay(q),
+              insufficient: _fromAccountId != null &&
+                  q.has(TransferQuoteIssue.insufficientFunds),
+              rate: q.multiplier?.toDouble() ?? 0,
               accountSelected: _fromAccountId != null,
-              onAmountChanged: (_) => setState(() => _balanceError = null),
+              onAmountChanged: (_) => setState(() {
+                _balanceError = null;
+                _submitError = null;
+              }),
               onAccountTap: () => _openMobileAccountSheet(context, fromBranch),
               onCurrencyTap: () =>
                   _openMobileCurrencySheet(context, receiverCurrencies),
               onQuickPick: (v) {
                 setState(() {
-                  _amountController.text = v.toStringAsFixed(0);
+                  _amountController.decimal = _dec(v);
                   _balanceError = null;
                 });
               },
               onMaxPick: () {
                 setState(() {
-                  _amountController.text = balance.toStringAsFixed(0);
+                  // Весь остаток без лишних копеек (а не округление вверх).
+                  _amountController.decimal = _dec(balance)
+                      .floor(scale: CurrencyCatalog.minorUnits(q.currency));
                   _balanceError = null;
                 });
               },
             ),
             const SizedBox(height: 18),
             _HeroSectionHeading(
-              title: 'Комиссия',
+              title: q.isCrossCurrency ? 'Курс и комиссия' : 'Комиссия',
               subtitle: 'Тип, размер и кто платит',
               icon: AppIcons.tune,
             ),
             const SizedBox(height: 10),
-            _buildHeroCommissionAndDealer(),
+            _buildMoneyParams(),
           ],
         );
       },
@@ -1075,78 +1163,17 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   Widget _buildMobileStepReview(BuildContext context) {
     return BlocBuilder<DashboardBloc, DashboardState>(
       builder: (context, dash) {
-        final user = context.read<AuthBloc>().state.user;
-        final fromBranch = _allBranches
-            .where((b) => b.id == _fromBranchId)
-            .cast<Branch?>()
-            .firstWhere((_) => true, orElse: () => null);
-        final toBranch = _allBranches
-            .where((b) => b.id == _toBranchId)
-            .cast<Branch?>()
-            .firstWhere((_) => true, orElse: () => null);
-        final balance = dash.accountBalances[_fromAccountId] ?? 0;
-        final amount = double.tryParse(_amountController.text) ?? 0;
-        final commissionValue =
-            double.tryParse(_commissionValueController.text) ?? 0;
-        final commission = _commissionType == CommissionType.percentage
-            ? amount * commissionValue / 100
-            : commissionValue;
-        final rate = _toCurrency == _transferCurrency
-            ? 1.0
-            : _multiplierFromInput(
-                double.tryParse(_exchangeRateController.text) ?? 1.0,
-                _transferCurrency,
-                _toCurrency,
-              );
-        final received =
-            (amount - commission).clamp(0, double.infinity) * rate;
-        final totalDebit = _commissionMode == CommissionMode.fromSender
-            ? amount + commission
-            : amount;
-        final insufficient =
-            _fromAccountId != null && amount > 0 && totalDebit > balance;
-        final commLabel = _commissionType == CommissionType.percentage
-            ? 'Комиссия (${_commissionValueController.text.isEmpty ? '0' : _commissionValueController.text}%)'
-            : 'Комиссия';
-        final commPayer = _commissionMode == CommissionMode.fromTransfer
-            ? 'удерживается из перевода'
-            : (_commissionMode == CommissionMode.fromAccount
-                ? 'на отдельный счёт'
-                : (_commissionMode == CommissionMode.fromSender
-                    ? 'отправитель'
-                    : 'получатель'));
-        return LiveReceiptPreview(
-          fromBranchName: fromBranch?.name ?? '—',
-          fromBranchCode: fromBranch != null
-              ? shortBranchCode(fromBranch.name, explicitCode: fromBranch.code)
-              : '—',
-          fromCountryFlag: flagForBranchCountry(fromBranch?.address),
-          toBranchName: toBranch?.name ?? '—',
-          toBranchCode: toBranch != null
-              ? shortBranchCode(toBranch.name, explicitCode: toBranch.code)
-              : '—',
-          toCountryFlag: flagForBranchCountry(toBranch?.address),
-          fromCurrency: _transferCurrency,
-          toCurrency: _toCurrency,
-          amount: amount,
-          received: received.toDouble(),
-          rate: rate,
-          commissionLabel: commLabel,
-          commission: commission,
-          commissionCurrency: _commissionCurrency,
-          commissionPayer: commPayer,
-          totalDebit: totalDebit,
-          senderName: _senderNameCtrl.text.trim(),
-          senderPhone: _senderPhoneCtrl.text.trim(),
-          receiverName: _receiverNameCtrl.text.trim(),
-          receiverPhone: _receiverPhoneCtrl.text.trim(),
-          description: _descriptionCtrl.text.trim(),
-          operatorName: user?.displayName ?? '—',
-          operatorBranchCode: fromBranch?.code ?? '',
-          draftId:
-              'TR-DRAFT-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}',
-          insufficient: insufficient,
-          compact: true,
+        final balance = (dash.accountBalances[_fromAccountId] ?? 0).toDouble();
+        final q = _quote(balance: balance);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildReceipt(q, compact: true),
+            if (q.issues.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _buildIssuesList(q),
+            ],
+          ],
         );
       },
     );
@@ -1154,27 +1181,38 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
 
   Widget _buildMobileStepCta(
       BuildContext context, TransferBlocState state, bool isCreating) {
+    // Почему «Далее» неактивна — подсказка над кнопкой (без догадок).
+    String? step0Blocker() {
+      if (_fromBranchId == null || _toBranchId == null) {
+        return 'Выберите филиалы отправителя и получателя';
+      }
+      if (_fromBranchId == _toBranchId) {
+        return 'Филиалы отправителя и получателя совпадают';
+      }
+      if (_fromAccountId == null) return 'Выберите счёт списания';
+      final q = _quote(balance: _balanceOf(_fromAccountId));
+      final issues = q.issues
+          .where((i) => !(i == TransferQuoteIssue.commissionFxMissing && _commissionFxPending))
+          .toList();
+      if (q.has(TransferQuoteIssue.amountNotPositive)) return null; // ещё вводят
+      if (issues.isNotEmpty) return q.describe(issues.first);
+      if (_commissionFxPending && q.has(TransferQuoteIssue.commissionFxMissing)) {
+        return 'Загружаем курс для пересчёта комиссии…';
+      }
+      if (_rateNeedsConfirmation) {
+        return 'Курс отличается от справочника — отметьте «Курс подтверждаю»';
+      }
+      if (_commissionMode == CommissionMode.fromAccount &&
+          _commissionAccountId == null) {
+        return 'Выберите счёт для зачисления комиссии';
+      }
+      return null;
+    }
+
     bool step0Ready() {
-      final amount = double.tryParse(_amountController.text) ?? 0;
-      final balance = context
-              .read<DashboardBloc>()
-              .state
-              .accountBalances[_fromAccountId] ??
-          0;
-      final commissionValue =
-          double.tryParse(_commissionValueController.text) ?? 0;
-      final commission = _commissionType == CommissionType.percentage
-          ? amount * commissionValue / 100
-          : commissionValue;
-      final totalDebit = _commissionMode == CommissionMode.fromSender
-          ? amount + commission
-          : amount;
-      return _fromBranchId != null &&
-          _toBranchId != null &&
-          _fromBranchId != _toBranchId &&
-          _fromAccountId != null &&
-          amount > 0 &&
-          totalDebit <= balance;
+      if (_fromAccountId == null) return false;
+      final q = _quote(balance: _balanceOf(_fromAccountId));
+      return step0Blocker() == null && q.isValid;
     }
 
     bool step1Ready() =>
@@ -1192,18 +1230,41 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
       1 => step1Ready(),
       _ => !isCreating,
     };
-    return _GradientPrimaryButton(
-      label: label,
-      icon: icon,
-      enabled: ready,
-      loading: _mobileStep == 2 && isCreating,
-      onPressed: () {
-        if (_mobileStep < 2) {
-          setState(() => _mobileStep += 1);
-        } else {
-          _submit(context);
-        }
-      },
+    final hint = switch (_mobileStep) {
+      0 => step0Blocker(),
+      1 => step1Ready() ? null : 'Укажите имена отправителя и получателя',
+      _ => null,
+    };
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_mobileStep == 2 && _submitError != null) ...[
+          _buildSubmitErrorBanner(),
+          const SizedBox(height: 8),
+        ],
+        if (hint != null) ...[
+          Text(
+            hint,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 12, color: AppColors.darkTextSecondary),
+          ),
+          const SizedBox(height: 6),
+        ],
+        _GradientPrimaryButton(
+          label: label,
+          icon: icon,
+          enabled: ready,
+          loading: _mobileStep == 2 && isCreating,
+          onPressed: () {
+            if (_mobileStep < 2) {
+              setState(() => _mobileStep += 1);
+            } else {
+              _submit(context);
+            }
+          },
+        ),
+      ],
     );
   }
 
@@ -1485,7 +1546,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
                     (a) => DropdownMenuItem(
                       value: a.id,
                       child: Text(
-                        '${CurrencyUtils.flag(a.currency)} ${a.name} (${a.currency})',
+                        CurrencyUtils.withFlag(a.currency, '${a.name} (${a.currency})'),
                       ),
                     ),
                   )
@@ -1568,7 +1629,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'Баланс: ${balance.formatCurrencyNoDecimals()} $accountCurrency',
+                                'Баланс: ${MoneyFormat.formatDouble(balance.toDouble(), accountCurrency, exact: true)}',
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w700,
@@ -1577,8 +1638,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                'Отрицательный баланс — кэш разошёлся с журналом операций. '
-                                'Попроси администратора запустить пересчёт балансов (миграция 031).',
+                                'Отрицательный баланс — остаток разошёлся с журналом операций. '
+                                'Попросите администратора пересчитать балансы.',
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: Theme.of(context)
@@ -1597,7 +1658,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
               return Padding(
                 padding: const EdgeInsets.only(top: AppSpacing.sm),
                 child: Text(
-                  'Доступно: ${balance.formatCurrencyNoDecimals()} $accountCurrency',
+                  'Доступно: ${MoneyFormat.formatDouble(balance.toDouble(), accountCurrency, exact: true)}',
                   style: TextStyle(
                     fontSize: 12,
                     color: Theme.of(context).colorScheme.primary,
@@ -1699,9 +1760,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           'Счёт получателя укажет бухгалтер филиала при подтверждении',
           style: TextStyle(
             fontSize: 12,
-            color: context.isDark
-                ? AppColors.darkTextSecondary
-                : AppColors.lightTextSecondary,
+            color: FormKitStyle.secondaryText(context),
           ),
         ),
         const SizedBox(height: AppSpacing.md),
@@ -1751,231 +1810,109 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   }
 
   Widget _buildDetailsSection() {
-    final fromBranch = _branches
-        .where((b) => b.id == _fromBranchId)
-        .cast<Branch?>()
-        .firstWhere((_) => true, orElse: () => null);
-    final senderCurrencies = _availableCurrencies(branch: fromBranch);
-
-    return _FormSection(
-      title: 'Параметры перевода',
-      icon: AppIcons.tune,
-      children: [
-        // ── Сумма + валюта отправителя в одной строке ──
-        // Валюта перевода жёстко привязана к валюте выбранного счёта.
-        // Хочешь сменить — выбери другой счёт.
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    return BlocBuilder<DashboardBloc, DashboardState>(
+      buildWhen: (a, b) => a.accountBalances != b.accountBalances,
+      builder: (context, dash) {
+        final cur = _transferCurrency.isEmpty ? 'USD' : _transferCurrency;
+        final balance =
+            _fromAccountId == null ? null : dash.accountBalances[_fromAccountId];
+        return _FormSection(
+          title: 'Параметры перевода',
+          icon: AppIcons.tune,
           children: [
-            Expanded(
-              flex: 3,
-              child: TextFormField(
-                controller: _amountController,
-                decoration: InputDecoration(
-                  labelText: 'Сумма к списанию',
-                  border: const OutlineInputBorder(),
-                  prefixIcon: const Icon(AppIcons.payments),
-                  hintText: '0',
-                  errorText: _balanceError,
-                ),
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [DecimalInputFormatter()],
-                onChanged: (_) => setState(() => _balanceError = null),
-                validator: (v) {
-                  if (v == null || v.isEmpty) return 'Введите сумму';
-                  final amount = double.tryParse(v);
-                  if (amount == null || amount <= 0) {
-                    return 'Сумма должна быть > 0';
-                  }
-                  return null;
-                },
-              ),
-            ),
-            const SizedBox(width: AppSpacing.sm),
-            Expanded(
-              flex: 2,
-              child: _LockedCurrencyField(
-                label: 'Валюта',
-                currency: _fromAccountId != null ? _transferCurrency : null,
-                helperText: _fromAccountId != null
-                    ? 'из счёта'
-                    : 'Выберите счёт',
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.md),
-
-        // ── Валюта получателя ──
-        // Если в настройках выключен флаг «использовать курсы валют»,
-        // блок полностью скрыт и валюта получения принудительно
-        // приравнивается к валюте отправителя.
-        BlocBuilder<UserPrefsCubit, UserPrefs>(
-          buildWhen: (a, b) => a.useExchangeRates != b.useExchangeRates,
-          builder: (context, prefs) {
-            if (!prefs.useExchangeRates) {
-              if (_toCurrency != _transferCurrency) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (!mounted) return;
-                  setState(() {
-                    _toCurrency = _transferCurrency;
-                    _resetRateInput();
-                  });
-                });
-              }
-              return const SizedBox.shrink();
-            }
-            final receiverBranch = _allBranches
-                .where((b) => b.id == _toBranchId)
-                .cast<Branch?>()
-                .firstWhere((_) => true, orElse: () => null);
-            final receiverCurrencies =
-                _availableCurrencies(branch: receiverBranch);
-            final isSame = _toCurrency == _transferCurrency;
-            return Padding(
-              padding: const EdgeInsets.only(bottom: AppSpacing.lg),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: _buildCurrencyDropdown(
-                      label: 'Валюта получения',
-                      value: _toCurrency,
-                      options: receiverCurrencies,
-                      helperText: isSame
-                          ? 'Совпадает с валютой отправителя — конвертация не нужна'
-                          : null,
-                      onChanged: (v) {
-                        setState(() {
-                          _toCurrency = v;
-                          _resetRateInput();
-                        });
-                      },
-                    ),
+            // ── Сумма + валюта отправителя в одной строке ──
+            // Валюта перевода жёстко привязана к валюте выбранного счёта.
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: MoneyField(
+                    controller: _amountController,
+                    currency: cur,
+                    label: 'Сумма к списанию',
+                    available: balance == null ? null : _dec(balance),
+                    errorText: _balanceError,
+                    enabled: !_isSubmitting,
+                    onChanged: (_) => setState(() {
+                      _balanceError = null;
+                      _submitError = null;
+                    }),
                   ),
-                  if (!isSame) ...[
-                    const SizedBox(width: AppSpacing.sm),
-                    Expanded(
-                      flex: 2,
-                      child: Focus(
-                        onFocusChange: (f) {
-                          if (!f) _restoreDefault(_exchangeRateController, '1.0');
-                        },
-                        child: TextFormField(
-                          controller: _exchangeRateController,
-                          decoration: InputDecoration(
-                            labelText: _rateLabel(_transferCurrency, _toCurrency),
-                            hintText: _rateHint(_transferCurrency, _toCurrency),
-                            border: const OutlineInputBorder(),
-                            errorText: _exchangeRateError,
-                            suffixText:
-                                _quotePair(_transferCurrency, _toCurrency)?.$2,
-                            prefixIcon: const Icon(AppIcons.swap_horiz),
-                          ),
-                          keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true),
-                          inputFormatters: [DecimalInputFormatter()],
-                          onTap: () => _smartClear(_exchangeRateController),
-                          onChanged: (_) =>
-                              setState(() => _exchangeRateError = null),
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  flex: 2,
+                  child: _LockedCurrencyField(
+                    label: 'Валюта',
+                    currency: _fromAccountId != null ? _transferCurrency : null,
+                    helperText: _fromAccountId != null
+                        ? 'из счёта'
+                        : 'Выберите счёт',
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: AppSpacing.md),
+
+            // ── Валюта получения ──
+            // Если в настройках выключен флаг «использовать курсы валют»,
+            // блок скрыт и валюта получения приравнивается к валюте
+            // отправителя. Курс — RateField в блоке ниже.
+            BlocBuilder<UserPrefsCubit, UserPrefs>(
+              buildWhen: (a, b) => a.useExchangeRates != b.useExchangeRates,
+              builder: (context, prefs) {
+                if (!prefs.useExchangeRates) {
+                  if (_toCurrency != _transferCurrency) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      setState(() {
+                        _toCurrency = _transferCurrency;
+                        _resetRateInput();
+                      });
+                    });
+                  }
+                  return const SizedBox.shrink();
+                }
+                final receiverBranch = _allBranches
+                    .where((b) => b.id == _toBranchId)
+                    .cast<Branch?>()
+                    .firstWhere((_) => true, orElse: () => null);
+                final receiverCurrencies =
+                    _availableCurrencies(branch: receiverBranch);
+                final isSame = _toCurrency == _transferCurrency;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: AppSpacing.lg),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: _buildCurrencyDropdown(
+                          label: 'Валюта получения',
+                          value: _toCurrency,
+                          options: receiverCurrencies,
+                          helperText: isSame
+                              ? 'Совпадает с валютой отправителя — конвертация не нужна'
+                              : null,
+                          onChanged: (v) {
+                            setState(() {
+                              _toCurrency = v;
+                              _resetRateInput();
+                            });
+                          },
                         ),
                       ),
-                    ),
-                  ],
-                ],
-              ),
-            );
-          },
-        ),
-
-        // ── Комиссия (отдельный визуальный блок) ──
-        _CommissionBlock(
-          type: _commissionType,
-          onTypeChanged: (t) => setState(() => _commissionType = t),
-          valueController: _commissionValueController,
-          onValueTap: () => _smartClear(_commissionValueController),
-          onValueChange: () => setState(() => _commissionError = null),
-          onValueBlur: () => _restoreDefault(_commissionValueController, '0'),
-          currency: _commissionCurrency,
-          currencies: senderCurrencies,
-          onCurrencyChanged: (v) =>
-              setState(() => _commissionCurrency = v),
-          transferCurrency: _transferCurrency,
-          errorText: _commissionError,
-          isFromAccountMode: _commissionMode == CommissionMode.fromAccount,
-        ),
-        const SizedBox(height: AppSpacing.sm),
-        _CommissionModePicker(
-          mode: _commissionMode,
-          onChanged: (m) {
-            setState(() {
-              _commissionMode = m;
-              if (m != CommissionMode.fromAccount) {
-                _commissionAccountId = null;
-              }
-            });
-          },
-        ),
-        if (_commissionMode == CommissionMode.fromAccount) ...[
-          const SizedBox(height: AppSpacing.sm),
-          DropdownButtonFormField<String>(
-            key: ValueKey('commission-acc-$_commissionAccountId-${_fromAccounts.length}'),
-            isExpanded: true,
-            decoration: const InputDecoration(
-              labelText: 'Счёт для зачисления комиссии',
-              helperText: 'Комиссия будет добавлена на этот счёт как доход',
-              helperMaxLines: 2,
-              border: OutlineInputBorder(),
-              prefixIcon: Icon(AppIcons.account_balance, size: 18),
-              isDense: true,
+                    ],
+                  ),
+                );
+              },
             ),
-            initialValue: _commissionAccountId != null &&
-                    _fromAccounts.any((a) => a.id == _commissionAccountId)
-                ? _commissionAccountId
-                : null,
-            items: _fromAccounts
-                .map((a) => DropdownMenuItem(
-                      value: a.id,
-                      child: Text(
-                        '${CurrencyUtils.flag(a.currency)} ${a.name} (${a.currency})',
-                      ),
-                    ))
-                .toList(),
-            onChanged: (v) {
-              setState(() {
-                _commissionAccountId = v;
-                if (v != null) {
-                  final m = _fromAccounts.where((a) => a.id == v);
-                  if (m.isNotEmpty) {
-                    _commissionCurrency = m.first.currency;
-                  }
-                }
-              });
-            },
-          ),
-        ],
-        const SizedBox(height: AppSpacing.md),
-        // ── Дилерская модель (buy/sell rate + spread profit) ────
-        _DealerModeBlock(
-          enabled: _dealerMode,
-          onToggle: (v) => setState(() {
-            _dealerMode = v;
-            if (!v) {
-              _buyRateCtrl.clear();
-              _sellRateCtrl.clear();
-            }
-          }),
-          baseCurrency: _baseCurrency,
-          sourceCurrency: _transferCurrency,
-          onBaseChanged: (v) => setState(() => _baseCurrency = v),
-          buyCtrl: _buyRateCtrl,
-          sellCtrl: _sellRateCtrl,
-          onRateChanged: () => setState(() {}),
-          spreadPreview: _dealerSpreadPreview,
-        ),
-      ],
+
+            // ── Курс, комиссия, кто платит, дилерский режим ──
+            _buildMoneyParams(),
+          ],
+        );
+      },
     );
   }
 
@@ -2020,367 +1957,217 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
     );
   }
 
-  Widget _buildPreview() {
-    final amount = double.tryParse(_amountController.text) ?? 0;
-    final commissionValue =
-        double.tryParse(_commissionValueController.text) ?? 0;
-    final commission = _commissionType == CommissionType.percentage
-        ? amount * commissionValue / 100
-        : commissionValue;
-    final rate = _toCurrency == _transferCurrency
-        ? 1.0
-        : _multiplierFromInput(
-            double.tryParse(_exchangeRateController.text) ?? 1.0,
-            _transferCurrency,
-            _toCurrency,
+  /// Предварительный расчёт. [receipt] — «чек» в правой колонке широкой
+  /// hero-раскладки; иначе — карточка. Выбор — по раскладке, не по теме (D5).
+  Widget _buildPreview({bool receipt = false}) {
+    return BlocBuilder<DashboardBloc, DashboardState>(
+      buildWhen: (a, b) => a.accountBalances != b.accountBalances,
+      builder: (context, dash) {
+        final balance = (dash.accountBalances[_fromAccountId] ?? 0).toDouble();
+        final q = _quote(balance: balance);
+        if (!q.amount.isPositive) return const SizedBox.shrink();
+        if (receipt) {
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: _buildReceipt(q),
+            ),
           );
-    // For fixed commission in different currency: fetch exchange rate. Percentage is already in transfer currency.
-    final needsCommissionRate = _commissionType == CommissionType.fixed &&
-        commission > 0 &&
-        _commissionCurrency.isNotEmpty &&
-        _commissionCurrency != _transferCurrency;
-    final isDark = context.isDark;
+        }
+        return _buildPreviewCard(q);
+      },
+    );
+  }
 
-    if (amount <= 0) return const SizedBox.shrink();
+  /// «Чек» перевода (широкий экран и шаг «Проверка» на телефоне).
+  Widget _buildReceipt(TransferQuote q, {bool compact = false}) {
+    final fromBranch = _branchById(_fromBranchId);
+    final toBranch = _branchById(_toBranchId);
+    final user = context.read<AuthBloc>().state.user;
+    return LiveReceiptPreview(
+      fromBranchName: fromBranch?.name ?? '—',
+      fromBranchCode: fromBranch != null
+          ? shortBranchCode(fromBranch.name, explicitCode: fromBranch.code)
+          : '—',
+      fromCountryFlag: flagForBranchCountry(fromBranch?.address),
+      toBranchName: toBranch?.name ?? '—',
+      toBranchCode: toBranch != null
+          ? shortBranchCode(toBranch.name, explicitCode: toBranch.code)
+          : '—',
+      toCountryFlag: flagForBranchCountry(toBranch?.address),
+      fromCurrency: q.currency,
+      toCurrency: q.toCurrency,
+      amount: q.amount.toDouble(),
+      received: _receivedForDisplay(q),
+      rate: q.multiplier?.toDouble() ?? 0,
+      commissionLabel: _commissionLabel,
+      commission: q.commission.toDouble(),
+      commissionCurrency: q.commission.currency,
+      commissionPayer: _commissionPayerLabel,
+      totalDebit: q.totalDebit.toDouble(),
+      senderName: _senderNameCtrl.text.trim(),
+      senderPhone: _senderPhoneCtrl.text.trim(),
+      receiverName: _receiverNameCtrl.text.trim(),
+      receiverPhone: _receiverPhoneCtrl.text.trim(),
+      description: _descriptionCtrl.text.trim(),
+      operatorName: user?.displayName ?? '—',
+      operatorBranchCode: fromBranch?.code ?? '',
+      // Стабильный номер черновика (раньше — время, мигал при каждом вводе).
+      draftId: 'TR-DRAFT-${_idempotencyKey.substring(0, 8).toUpperCase()}',
+      insufficient:
+          _fromAccountId != null && q.has(TransferQuoteIssue.insufficientFunds),
+      compact: compact,
+    );
+  }
 
-    // Desktop+dark: rich tilted "thermal-printer" receipt preview
-    // (matches transfer-create-desktop reference). Mobile and light theme
-    // keep the simpler breakdown card below.
-    if (context.isDesktop && isDark) {
-      return _buildDesktopReceipt(
-        amount: amount,
-        commission: commission,
-        rate: rate,
-        needsCommissionRate: needsCommissionRate,
-      );
-    }
-
-    Widget previewContent;
-    if (needsCommissionRate) {
-      previewContent = FutureBuilder(
-        future: sl<ExchangeRateRepository>()
-            .getLatestRate(_commissionCurrency, _transferCurrency)
-            .then((r) => r.fold((_) => null, (v) => v)),
-        builder: (ctx, snap) {
-          final commissionRate = snap.data?.rate ?? 0.0;
-          final commissionInTransferCur = commissionRate > 0
-              ? commission * commissionRate
-              : commission;
-          final receiverGets = (amount - commissionInTransferCur) * rate;
-          final totalDebit = amount;
-          if (commissionRate <= 0) {
-            return Padding(
-              padding: const EdgeInsets.all(AppSpacing.sm),
-              child: Text(
-                'Курс $_commissionCurrency → $_transferCurrency не найден. '
-                'Установите в настройках курсов валют.',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.error,
-                ),
-              ),
-            );
-          }
-          return _buildPreviewContent(
-            amount: amount,
-            commission: commission,
-            commissionInTransferCur: commissionInTransferCur,
-            totalDebit: totalDebit,
-            receiverGets: receiverGets,
-            isDark: isDark,
-            showCommissionRateNote: true,
-          );
-        },
-      );
-    } else {
-      final commissionInTransferCur = commission;
-      final receiverGets = (amount - commissionInTransferCur) * rate;
-      final totalDebit = amount;
-      previewContent = _buildPreviewContent(
-        amount: amount,
-        commission: commission,
-        commissionInTransferCur: commissionInTransferCur,
-        totalDebit: totalDebit,
-        receiverGets: receiverGets,
-        isDark: isDark,
-        showCommissionRateNote: false,
-      );
-    }
-
+  /// Карточка «Предварительный расчёт» (классическая форма).
+  Widget _buildPreviewCard(TransferQuote q) {
+    final scheme = Theme.of(context).colorScheme;
+    final secondary = FormKitStyle.secondaryText(context);
+    final received = q.receiverGetsConverted;
+    final commissionInCur = q.commissionInTransferCurrency;
+    final commissionExtra = <String>[
+      _commissionPayerLabel,
+      if (_commissionType == CommissionType.fixed &&
+          _effectiveCommissionCurrency != q.commission.currency &&
+          (_commissionValueController.decimal ?? Decimal.zero) > Decimal.zero)
+        'введено ${MoneyFormat.format(_commissionValueController.decimal!, _effectiveCommissionCurrency, exact: true)}',
+      if (commissionInCur != null && commissionInCur.currency != q.commission.currency)
+        '≈ ${commissionInCur.format(exact: true)}',
+    ].join(' · ');
     return Container(
       padding: const EdgeInsets.all(AppSpacing.lg),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            AppColors.primary.withValues(alpha: isDark ? 0.10 : 0.06),
-            AppColors.primary.withValues(alpha: isDark ? 0.04 : 0.02),
-          ],
-        ),
+        color: scheme.primary.withValues(alpha: 0.06),
         borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
         border: Border.all(
-          color: AppColors.primary.withValues(alpha: 0.25),
+          color: scheme.primary.withValues(alpha: 0.25),
           width: 0.8,
         ),
       ),
-      child: previewContent,
-    );
-  }
-
-  Widget _buildDesktopReceipt({
-    required double amount,
-    required double commission,
-    required double rate,
-    required bool needsCommissionRate,
-  }) {
-    final fromBranch = _allBranches
-        .where((b) => b.id == _fromBranchId)
-        .cast<Branch?>()
-        .firstWhere((_) => true, orElse: () => null);
-    final toBranch = _allBranches
-        .where((b) => b.id == _toBranchId)
-        .cast<Branch?>()
-        .firstWhere((_) => true, orElse: () => null);
-    final user = context.read<AuthBloc>().state.user;
-    final balance = context
-            .read<DashboardBloc>()
-            .state
-            .accountBalances[_fromAccountId] ??
-        0;
-
-    final commLabel = _commissionType == CommissionType.percentage
-        ? 'Комиссия (${_commissionValueController.text.isEmpty ? '0' : _commissionValueController.text}%)'
-        : 'Комиссия';
-    final commPayer = _commissionMode == CommissionMode.fromTransfer
-        ? 'удерживается из перевода'
-        : (_commissionMode == CommissionMode.fromAccount
-            ? 'на отдельный счёт'
-            : (_commissionMode == CommissionMode.fromSender
-                ? 'отправитель'
-                : 'получатель'));
-
-    // Async branch: fetch commission FX if needed; otherwise compute synchronously.
-    Widget receiptOf({
-      required double commissionInTransferCur,
-      required double receiverGets,
-      required double totalDebit,
-    }) =>
-        LiveReceiptPreview(
-          fromBranchName: fromBranch?.name ?? '—',
-          fromBranchCode: fromBranch != null
-              ? shortBranchCode(fromBranch.name,
-                  explicitCode: fromBranch.code)
-              : '—',
-          fromCountryFlag:
-              flagForBranchCountry(fromBranch?.address),
-          toBranchName: toBranch?.name ?? '—',
-          toBranchCode: toBranch != null
-              ? shortBranchCode(toBranch.name, explicitCode: toBranch.code)
-              : '—',
-          toCountryFlag: flagForBranchCountry(toBranch?.address),
-          fromCurrency: _transferCurrency,
-          toCurrency: _toCurrency,
-          amount: amount,
-          received: receiverGets,
-          rate: rate,
-          commissionLabel: commLabel,
-          commission: commission,
-          commissionCurrency: _commissionCurrency,
-          commissionPayer: commPayer,
-          totalDebit: totalDebit,
-          senderName: _senderNameCtrl.text.trim(),
-          senderPhone: _senderPhoneCtrl.text.trim(),
-          receiverName: _receiverNameCtrl.text.trim(),
-          receiverPhone: _receiverPhoneCtrl.text.trim(),
-          description: _descriptionCtrl.text.trim(),
-          operatorName: user?.displayName ?? '—',
-          operatorBranchCode: fromBranch?.code ?? '',
-          draftId:
-              'TR-DRAFT-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}',
-          insufficient: (_commissionMode == CommissionMode.fromSender
-                  ? amount + commission
-                  : amount) >
-              balance,
-        );
-
-    Widget centered(Widget child) => Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: child,
-          ),
-        );
-
-    if (needsCommissionRate) {
-      return centered(
-        FutureBuilder(
-          future: sl<ExchangeRateRepository>()
-              .getLatestRate(_commissionCurrency, _transferCurrency)
-              .then((r) => r.fold((_) => null, (v) => v)),
-          builder: (ctx, snap) {
-            final commissionRate = snap.data?.rate ?? 0.0;
-            final commissionInTransferCur =
-                commissionRate > 0 ? commission * commissionRate : commission;
-            final receiverGets = (amount - commissionInTransferCur) * rate;
-            return receiptOf(
-              commissionInTransferCur: commissionInTransferCur,
-              receiverGets: receiverGets,
-              totalDebit: amount,
-            );
-          },
-        ),
-      );
-    }
-    final receiverGets = (amount - commission) * rate;
-    return centered(
-      receiptOf(
-        commissionInTransferCur: commission,
-        receiverGets: receiverGets,
-        totalDebit: amount,
-      ),
-    );
-  }
-
-  Widget _buildPreviewContent({
-    required double amount,
-    required double commission,
-    required double commissionInTransferCur,
-    required double totalDebit,
-    required double receiverGets,
-    required bool isDark,
-    bool showCommissionRateNote = false,
-  }) {
-    final secondary = isDark
-        ? AppColors.darkTextSecondary
-        : AppColors.lightTextSecondary;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Заголовок + сумма к получению (главный показатель)
-        Row(
-          children: [
-            Icon(AppIcons.calculate,
-                size: 18, color: AppColors.primary),
-            const SizedBox(width: 6),
-            Text(
-              'Предварительный расчёт',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.4,
-                color: secondary,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.sm),
-        Text(
-          'Получатель получит',
-          style: TextStyle(fontSize: 12, color: secondary),
-        ),
-        const SizedBox(height: 4),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            Flexible(
-              child: Text(
-                receiverGets.formatCurrencyNoDecimals(),
-                style: const TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w800,
-                  fontFamily: 'JetBrains Mono',
-                  letterSpacing: -0.5,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _toCurrency,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: AppColors.primary,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.md),
-        Divider(
-          height: 1,
-          color: AppColors.primary.withValues(alpha: 0.15),
-        ),
-        const SizedBox(height: AppSpacing.md),
-
-        // Разбивка
-        _BreakdownRow(
-          label: 'Списание с отправителя',
-          value: totalDebit,
-          currency: _transferCurrency,
-          icon: AppIcons.arrow_upward,
-          iconColor: Colors.red.shade400,
-        ),
-        const SizedBox(height: 6),
-        _BreakdownRow(
-          label: _commissionType == CommissionType.percentage
-              ? 'Комиссия (${_commissionValueController.text.isEmpty ? '0' : _commissionValueController.text}%)'
-              : 'Комиссия',
-          value: commission,
-          currency: _commissionCurrency,
-          icon: AppIcons.account_balance,
-          iconColor: Colors.orange.shade400,
-          extra: _commissionCurrency != _transferCurrency && commissionInTransferCur > 0
-              ? '≈ ${commissionInTransferCur.formatCurrencyNoDecimals()} $_transferCurrency'
-              : null,
-        ),
-        if (_toCurrency != _transferCurrency) ...[
-          const SizedBox(height: 6),
-          _BreakdownRow(
-            label: 'Курс конвертации',
-            value: null,
-            currency: '',
-            icon: AppIcons.swap_horiz,
-            iconColor: AppColors.primary,
-            customRight: _rateSummary(),
-          ),
-        ],
-        if (showCommissionRateNote) ...[
-          const SizedBox(height: AppSpacing.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Row(
             children: [
-              Icon(AppIcons.info_outline, size: 12, color: secondary),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  'Курс комиссии в $_transferCurrency взят из настроек',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontStyle: FontStyle.italic,
-                    color: secondary,
-                  ),
+              Icon(AppIcons.calculate, size: 18, color: scheme.primary),
+              const SizedBox(width: 6),
+              Text(
+                'Предварительный расчёт',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.4,
+                  color: secondary,
                 ),
               ),
             ],
           ),
+          const SizedBox(height: AppSpacing.sm),
+          Text('Получатель получит', style: TextStyle(fontSize: 12, color: secondary)),
+          const SizedBox(height: 4),
+          Text(
+            received == null ? '— ${q.toCurrency}' : received.format(exact: true),
+            style: FormKitStyle.amount(context, fontSize: 28, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: AppSpacing.md),
+          Divider(height: 1, color: scheme.primary.withValues(alpha: 0.15)),
+          const SizedBox(height: AppSpacing.md),
+          _BreakdownRow(
+            label: 'Спишем со счёта',
+            value: q.totalDebit.format(exact: true),
+            icon: AppIcons.arrow_upward,
+            iconColor: FormKitStyle.negative(context),
+          ),
+          const SizedBox(height: 6),
+          _BreakdownRow(
+            label: _commissionLabel,
+            value: q.commission.format(exact: true),
+            icon: AppIcons.account_balance,
+            iconColor: FormKitStyle.warning(context),
+            extra: commissionExtra,
+          ),
+          if (q.isCrossCurrency) ...[
+            const SizedBox(height: 6),
+            _BreakdownRow(
+              label: 'Курс',
+              value: q.rate?.label ?? 'не указан',
+              icon: AppIcons.swap_horiz,
+              iconColor: scheme.primary,
+              extra: _rateDeviationText(q),
+            ),
+          ],
+          if (q.balanceAfter != null) ...[
+            const SizedBox(height: 6),
+            _BreakdownRow(
+              label: 'Остаток счёта после',
+              value: q.balanceAfter!.format(exact: true),
+              icon: AppIcons.account_balance_wallet,
+              iconColor: secondary,
+            ),
+          ],
+          if (q.issues.isNotEmpty) ...[
+            const SizedBox(height: AppSpacing.sm),
+            _buildIssuesList(q),
+          ],
         ],
+      ),
+    );
+  }
+
+  /// «справочник 1 USD = 12 790 UZS (−0.1%)» или null.
+  String? _rateDeviationText(TransferQuote q) {
+    final r = q.rate;
+    final ref = _refRate;
+    if (r == null || ref == null || !q.isCrossCurrency) return null;
+    try {
+      return 'справочник ${ref.label} (${MoneyFormat.percent(r.deviationPercent(ref))})';
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  /// Проблемы расчёта списком (жёлтым — до проведения).
+  Widget _buildIssuesList(TransferQuote q) {
+    final color = FormKitStyle.warning(context);
+    final messages = [
+      for (final i in q.issues)
+        if (!(i == TransferQuoteIssue.commissionFxMissing && _commissionFxPending))
+          q.describe(i),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final m in messages)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(AppIcons.error_outline, size: 13, color: color),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(m, style: TextStyle(fontSize: 11.5, color: color)),
+                ),
+              ],
+            ),
+          ),
       ],
     );
   }
 
-  String _rateSummary() {
-    final input = double.tryParse(_exchangeRateController.text) ?? 0;
-    if (input <= 0) return '—';
-    final pair = _quotePair(_transferCurrency, _toCurrency);
-    if (pair != null) {
-      final (strong, weak) = pair;
-      return '1 $strong = ${input.formatCurrency()} $weak';
-    }
-    return '1 $_transferCurrency = ${input.formatCurrency()} $_toCurrency';
-  }
+  Widget _buildSubmitErrorBanner() => FormErrorBanner(
+        error: _submitError!,
+        title: 'Перевод не создан',
+        onDismiss: () => setState(() => _submitError = null),
+      );
 
   Widget _buildSubmitButton(BuildContext context, TransferBlocState state) {
-    final isCreating = state.status == TransferBlocStatus.creating;
+    final isCreating =
+        state.status == TransferBlocStatus.creating || _isSubmitting;
 
     return SizedBox(
       height: 48,
@@ -2416,215 +2203,114 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   }
 
   Future<void> _doSubmit(BuildContext context) async {
-    if (!_formKey.currentState!.validate()) return;
+    setState(() => _submitError = null);
+    if (!(_formKey.currentState?.validate() ?? false)) return;
 
-    // Снимок layout/темы ДО async-гэпов: эти свойства не меняются за время
-    // сабмита, а чтение context.isDesktop/isDark после await справедливо
-    // ругается линтером (use_build_context_synchronously).
-    final isDesktopLayout = context.isDesktop;
-    final isDarkTheme = context.isDark;
-
-    final amount = double.parse(_amountController.text);
-    if (_fromAccountId == null) return;
-
-    final balance = context.read<DashboardBloc>().state.accountBalances[_fromAccountId] ?? 0;
-    // Pre-flight баланса: учитываем выбранный режим комиссии. Для
-    // fromTransfer / fromAccount списание = amount; для fromSender —
-    // amount + commission. Для toReceiver — amount (но он в UI скрыт).
-    final commissionValueForCheck =
-        double.tryParse(_commissionValueController.text) ?? 0;
-    final commissionForCheck = _commissionType == CommissionType.percentage
-        ? amount * commissionValueForCheck / 100
-        : commissionValueForCheck;
-    final totalDebit = _commissionMode == CommissionMode.fromSender
-        ? amount + commissionForCheck
-        : amount;
-    if (totalDebit > balance) {
-      setState(() {
-        _balanceError = 'Недостаточно средств. Доступно: ${balance.formatCurrencyNoDecimals()}, требуется: ${totalDebit.formatCurrencyNoDecimals()} $_transferCurrency';
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Недостаточно средств. Доступно: ${balance.formatCurrencyNoDecimals()} $_transferCurrency. '
-            'Пополните счёт через «Пополнение филиала» (вкладка «Без источника»).',
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
-          backgroundColor: Theme.of(context).colorScheme.error,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 6),
-        ),
-      );
+    // Hero-раскладки не имеют валидаторов у выбора маршрута/счёта —
+    // проверяем явно, иначе `!` ниже упадёт.
+    if (_fromBranchId == null || _toBranchId == null) {
+      setState(() => _submitError = 'Выберите филиалы отправителя и получателя');
       return;
     }
-
-    final commissionValue =
-        double.tryParse(_commissionValueController.text) ?? 0;
-    final rateInput = double.tryParse(_exchangeRateController.text) ?? 1.0;
-    final exchangeRate = _toCurrency == _transferCurrency
-        ? 1.0
-        : _multiplierFromInput(rateInput, _transferCurrency, _toCurrency);
-    if (_toCurrency != _transferCurrency && (rateInput <= 0 || exchangeRate <= 0)) {
-      setState(() {
-        _exchangeRateError = 'Укажите положительный курс для разных валют';
-      });
+    if (_fromAccountId == null) {
+      setState(() => _submitError = 'Выберите счёт списания');
       return;
     }
-    final commission = _commissionType == CommissionType.percentage
-        ? amount * commissionValue / 100
-        : commissionValue;
-    if (commission >= amount) {
-      setState(() {
-        _commissionError =
-            'Комиссия должна быть меньше суммы перевода (режим: списание с отправителя)';
-      });
-      return;
-    }
-    final currency =
-        _transferCurrency.isNotEmpty ? _transferCurrency : 'USD';
-    final toCur = _toCurrency.isNotEmpty ? _toCurrency : currency;
-
-    // Pre-flight: серверный private.fx_rate бросит исключение, если для пары
-    // commission_currency → transfer_currency нет курса (ни прямого, ни
-    // обратного).  Проверяем заранее и показываем понятную подсказку с
-    // переходом в раздел «Курсы валют», иначе пользователь видит RAISE
-    // EXCEPTION и думает, что что-то сломалось (см. жалобу: «курс в
-    // настройках не настроена»).  Процентная комиссия и совпадающая валюта
-    // в pre-flight не нуждаются — fx_rate их не запрашивает.
-    if (_commissionType == CommissionType.fixed &&
-        commission > 0 &&
-        _commissionCurrency.isNotEmpty &&
-        _commissionCurrency != currency) {
-      // Захватываем все context-зависимые объекты ДО await, чтобы потом
-      // не было use_build_context_synchronously — линтер не доверяет
-      // mounted-check после async gap, а через локальные ссылки можно
-      // безопасно дёргать messenger/theme/errorColor.
-      final messenger = ScaffoldMessenger.of(context);
-      final errorColor = Theme.of(context).colorScheme.error;
-      void goToRates() => context.go('/exchange-rates');
-      final direct = await sl<ExchangeRateRepository>()
-          .getLatestRate(_commissionCurrency, currency)
-          .then((r) => r.fold((_) => null, (v) => v));
-      final inverse = direct == null
-          ? await sl<ExchangeRateRepository>()
-              .getLatestRate(currency, _commissionCurrency)
-              .then((r) => r.fold((_) => null, (v) => v))
-          : null;
-      final hasRate =
-          (direct?.rate ?? 0) > 0 || (inverse?.rate ?? 0) > 0;
-      if (!hasRate) {
-        if (!mounted) return;
-        setState(() {
-          _commissionError = 'Курс $_commissionCurrency → $currency не задан. '
-              'Откройте «Курсы валют» и добавьте пару, либо установите валюту '
-              'комиссии равной валюте перевода ($currency).';
-        });
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(
-              'Не задан курс $_commissionCurrency → $currency для пересчёта комиссии. '
-              'Перейдите в «Курсы валют» и добавьте пару.',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            backgroundColor: errorColor,
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 6),
-            action: SnackBarAction(
-              label: 'Открыть',
-              textColor: Colors.white,
-              onPressed: () {
-                if (mounted) goToRates();
-              },
-            ),
-          ),
-        );
-        return;
-      }
-    }
-
-    if (!mounted) return;
     if (_commissionMode == CommissionMode.fromAccount &&
         _commissionAccountId == null) {
       setState(() {
         _commissionError = 'Выберите счёт для зачисления комиссии';
+        _submitError = _commissionError;
       });
       return;
     }
 
-    // Финтех: явное подтверждение перед необратимым списанием со счёта.
-    // Пропускаем на мобильном тёмном степпере — там шаг «Проверка» уже
-    // играет роль review; на десктопе/legacy подтверждения раньше не было.
-    final skipConfirm = !isDesktopLayout && isDarkTheme;
-    if (!skipConfirm) {
-      if (!context.mounted) return;
-      final receiverGets = switch (_commissionMode) {
-        CommissionMode.fromTransfer => amount - commission,
-        CommissionMode.toReceiver => amount + commission,
-        _ => amount,
-      };
-      final converted =
-          toCur != currency ? receiverGets * exchangeRate : receiverGets;
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Создать перевод?'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Сумма перевода: '
-                  '${amount.formatCurrencyNoDecimals()} $currency'),
-              if (toCur != currency)
-                Text('Получатель получит: '
-                    '${converted.formatCurrencyNoDecimals()} $toCur'),
-              if (commission > 0)
-                Text('Комиссия: '
-                    '${commission.formatCurrencyNoDecimals()} $_commissionCurrency'),
-              const SizedBox(height: 8),
-              Text(
-                'Со счёта будет списано '
-                '${totalDebit.formatCurrencyNoDecimals()} $currency. '
-                'Действие необратимо.',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Отмена'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Создать'),
-            ),
-          ],
-        ),
-      );
-      if (ok != true) return;
+    final balance = _balanceOf(_fromAccountId);
+    var q = _quote(balance: balance);
+
+    // Курс пересчёта комиссии ещё не пришёл — догружаем сейчас: серверный
+    // private.fx_rate без него откажет «курс не настроен».
+    if (q.has(TransferQuoteIssue.commissionFxMissing)) {
+      final cur = q.currency;
+      final commCur = _effectiveCommissionCurrency;
+      final m = await TransferRates.multiplier(commCur, cur);
+      if (!mounted) return;
+      if (m != null) {
+        setState(() {
+          _commissionFx = m;
+          _fxKey = '$commCur/$cur';
+          _commissionFxPending = false;
+        });
+        q = _quote(balance: balance);
+      }
     }
+
+    if (!q.isValid) {
+      final insufficient = q.has(TransferQuoteIssue.insufficientFunds);
+      setState(() {
+        if (insufficient) {
+          _balanceError = q.describe(TransferQuoteIssue.insufficientFunds);
+        }
+        _submitError = [
+          ...q.messages,
+          if (insufficient)
+            'Пополните счёт через «Пополнение филиала» (вкладка «Без источника»).',
+          if (q.has(TransferQuoteIssue.commissionFxMissing) ||
+              q.has(TransferQuoteIssue.rateMissing))
+            'Курсы задаются в разделе «Курсы валют».',
+        ].join('\n');
+      });
+      return;
+    }
+
+    // Курс сильно отличается от справочника — нужна явная галочка (на
+    // телефоне поле курса на шаге 1, форма его сейчас не проверяет).
+    if (_rateNeedsConfirmation) {
+      setState(() => _submitError =
+          'Курс отличается от справочника больше чем на 5%. Вернитесь к полю '
+          'курса и отметьте «Курс подтверждаю».');
+      return;
+    }
+
+    // D5: подтверждение денежной операции — ВСЕГДА, в любой раскладке и
+    // теме (раньше на телефоне в тёмной теме его не было). Суммы — с
+    // копейками, «получит» — в валюте получения.
+    if (!context.mounted) return;
+    final ok = await confirmMoneyOp(
+      context,
+      title: 'Создать перевод?',
+      summary: _confirmSummary(q),
+      confirmLabel: 'Создать перевод',
+    );
+    if (!ok) return;
 
     // F4 (AML/KYC) — НЕблокирующий предполётный скрин субъекта. Любая
     // ошибка скрина не мешает создать перевод; при срабатывании порога
     // оператор подтверждает вручную и флаг пишется в журнал.
     if (!context.mounted) return;
+    final amount = q.amount.toDouble();
     final amlOk =
-        await _amlPreflight(context, amount: amount, currency: currency);
+        await _amlPreflight(context, amount: amount, currency: q.currency);
     if (!amlOk) return;
 
     if (!context.mounted) return;
+    final commissionValue =
+        (_commissionValueController.decimal ?? Decimal.zero).toDouble();
+    _awaitingCreate = true;
     context.read<TransferBloc>().add(TransferCreateRequested(
           fromBranchId: _fromBranchId!,
           toBranchId: _toBranchId!,
           fromAccountId: _fromAccountId!,
           toAccountId: null,
-          toCurrency: toCur != currency ? toCur : null,
+          toCurrency: q.isCrossCurrency ? q.toCurrency : null,
           amount: amount,
-          currency: currency,
-          exchangeRate: exchangeRate,
+          currency: q.currency,
+          // Множитель «валюта перевода → валюта получения» из котировки
+          // «1 сильная = X слабой» (RateField).
+          exchangeRate: q.isCrossCurrency ? q.multiplier!.toDouble() : 1.0,
           commissionType: _commissionType.name,
           commissionValue: commissionValue,
-          commissionCurrency: _commissionCurrency,
+          commissionCurrency: _effectiveCommissionCurrency,
           commissionMode: _commissionMode.name,
           commissionAccountId: _commissionMode == CommissionMode.fromAccount
               ? _commissionAccountId
@@ -2643,6 +2329,70 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           baseCurrency:
               _dealerBuyValue > 0 && _dealerSellValue > 0 ? _baseCurrency : null,
         ));
+  }
+
+  /// Сводка для подтверждения: маршрут, списание, комиссия, курс,
+  /// «получит» в валюте получения, остаток счёта до/после.
+  MoneyOpSummary _confirmSummary(TransferQuote q) {
+    final fromBranch = _branchById(_fromBranchId);
+    final toBranch = _branchById(_toBranchId);
+    final account = _fromAccounts.where((a) => a.id == _fromAccountId).firstOrNull;
+    final commissionAccount =
+        _fromAccounts.where((a) => a.id == _commissionAccountId).firstOrNull;
+    final receiver = _receiverNameCtrl.text.trim();
+    final warnings = <String>[];
+    final r = q.rate;
+    final ref = _refRate;
+    if (r != null && ref != null && q.isCrossCurrency) {
+      try {
+        if (r.deviatesFrom(ref)) {
+          warnings.add('Курс отличается от справочника (${ref.label}) на '
+              '${MoneyFormat.percent(r.deviationPercent(ref))}');
+        }
+      } on ArgumentError {
+        // Справочник другой пары — не сравниваем.
+      }
+    }
+    final commissionHint = switch (_commissionMode) {
+      CommissionMode.fromAccount => commissionAccount == null
+          ? 'на отдельный счёт'
+          : 'на счёт ${accountLabel(commissionAccount)}',
+      _ => _commissionPayerLabel,
+    };
+    return MoneyOpSummary(
+      title: '${fromBranch?.name ?? '—'} → ${toBranch?.name ?? '—'}',
+      lines: [
+        MoneySummaryLine.money(
+          'Спишем со счёта',
+          q.totalDebit,
+          emphasis: true,
+          hint: account == null ? null : accountLabel(account),
+        ),
+        if (q.totalDebit.amount != q.amount.amount)
+          MoneySummaryLine.money('Сумма перевода', q.amount),
+        if (q.commission.isPositive)
+          MoneySummaryLine.money('Комиссия', q.commission, hint: commissionHint),
+        if (q.isCrossCurrency && r != null) MoneySummaryLine.text('Курс', r.label),
+        if (q.receiverGetsConverted != null)
+          MoneySummaryLine.money(
+            'Получатель получит',
+            q.receiverGetsConverted!,
+            emphasis: true,
+            hint: receiver.isEmpty ? null : receiver,
+          ),
+      ],
+      balances: [
+        if (q.available != null && q.balanceAfter != null)
+          BalanceChange(
+            label: account == null ? 'Счёт списания' : accountLabel(account),
+            before: q.available!,
+            after: q.balanceAfter!,
+          ),
+      ],
+      warnings: warnings,
+      footnote: 'Сумма спишется со счёта сразу после подтверждения. '
+          'Пока перевод не принят, его можно отменить с возвратом на счёт.',
+    );
   }
 
   /// F4 (AML/KYC) — НЕблокирующий скрин субъекта перевода по телефону.
@@ -2770,7 +2520,7 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
   /// Spread profit preview (= amount − (amount/buy)*sell) в валюте перевода.
   double get _dealerSpreadPreview {
     if (!_dealerMode) return 0;
-    final amt = double.tryParse(_amountController.text.replaceAll(',', '.')) ?? 0;
+    final amt = _amountController.decimal?.toDouble() ?? 0;
     if (amt <= 0 || _dealerBuyValue <= 0 || _dealerSellValue <= 0) return 0;
     if (_baseCurrency == _transferCurrency) return 0;
     return amt - (amt / _dealerBuyValue) * _dealerSellValue;
@@ -2817,315 +2567,51 @@ class _BreakdownRow extends StatelessWidget {
   const _BreakdownRow({
     required this.label,
     required this.value,
-    required this.currency,
     required this.icon,
     required this.iconColor,
     this.extra,
-    this.customRight,
   });
 
   final String label;
-  final double? value;
-  final String currency;
+
+  /// Уже отформатированное значение (MoneyFormat / Rate.label).
+  final String value;
   final IconData icon;
   final Color iconColor;
   final String? extra;
-  final String? customRight;
 
   @override
   Widget build(BuildContext context) {
-    final secondary = context.isDark
-        ? AppColors.darkTextSecondary
-        : AppColors.lightTextSecondary;
+    final secondary = FormKitStyle.secondaryText(context);
     return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, size: 14, color: iconColor),
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, size: 14, color: iconColor),
+        ),
         const SizedBox(width: 8),
         Expanded(
-          child: Text(
-            label,
-            style: TextStyle(fontSize: 12.5, color: secondary),
-          ),
+          child: Text(label, style: TextStyle(fontSize: 12.5, color: secondary)),
         ),
-        if (customRight != null)
-          Text(
-            customRight!,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              fontFamily: 'JetBrains Mono',
-            ),
-          )
-        else
-          Column(
+        const SizedBox(width: 8),
+        Flexible(
+          flex: 2,
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Text(
-                '${value!.formatCurrencyNoDecimals()} $currency',
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  fontFamily: 'JetBrains Mono',
-                ),
+                value,
+                textAlign: TextAlign.end,
+                style: FormKitStyle.amount(context, fontSize: 14, fontWeight: FontWeight.w700),
               ),
-              if (extra != null)
+              if (extra != null && extra!.isNotEmpty)
                 Text(
                   extra!,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontStyle: FontStyle.italic,
-                    color: secondary,
-                  ),
+                  textAlign: TextAlign.end,
+                  style: TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: secondary),
                 ),
             ],
-          ),
-      ],
-    );
-  }
-}
-
-class _CommissionBlock extends StatelessWidget {
-  const _CommissionBlock({
-    required this.type,
-    required this.onTypeChanged,
-    required this.valueController,
-    required this.onValueTap,
-    required this.onValueChange,
-    required this.onValueBlur,
-    required this.currency,
-    required this.currencies,
-    required this.onCurrencyChanged,
-    required this.transferCurrency,
-    required this.errorText,
-    this.isFromAccountMode = false,
-  });
-
-  final CommissionType type;
-  final ValueChanged<CommissionType> onTypeChanged;
-  final TextEditingController valueController;
-  final VoidCallback onValueTap;
-  final VoidCallback onValueChange;
-  final VoidCallback onValueBlur;
-  final String currency;
-  final List<String> currencies;
-  final ValueChanged<String> onCurrencyChanged;
-  final String transferCurrency;
-  final String? errorText;
-
-  /// Когда true — валюта блокируется и берётся из выбранного счёта.
-  final bool isFromAccountMode;
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = context.isDark;
-    final isPercent = type == CommissionType.percentage;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(
-          AppSpacing.md, AppSpacing.sm, AppSpacing.md, AppSpacing.md),
-      decoration: BoxDecoration(
-        color: Theme.of(context)
-            .colorScheme
-            .surfaceContainerHighest
-            .withValues(alpha: isDark ? 0.4 : 0.6),
-        borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outline.withValues(alpha: 0.15),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(AppIcons.account_balance,
-                  size: 16, color: Theme.of(context).colorScheme.primary),
-              const SizedBox(width: 6),
-              Text(
-                'Комиссия',
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-              ),
-              const Spacer(),
-              SegmentedButton<CommissionType>(
-                segments: CommissionType.values
-                    .map((t) => ButtonSegment<CommissionType>(
-                          value: t,
-                          label: Text(
-                            t == CommissionType.percentage ? '%' : 'Фикс',
-                            style: const TextStyle(fontSize: 11),
-                          ),
-                        ))
-                    .toList(),
-                selected: {type},
-                onSelectionChanged: (v) => onTypeChanged(v.first),
-                style: const ButtonStyle(
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: Focus(
-                  onFocusChange: (f) {
-                    if (!f) onValueBlur();
-                  },
-                  child: TextFormField(
-                    controller: valueController,
-                    decoration: InputDecoration(
-                      labelText: isPercent ? 'Процент' : 'Сумма',
-                      border: const OutlineInputBorder(),
-                      suffixText: isPercent ? '%' : currency,
-                      hintText: isPercent ? '1.5' : '100',
-                      errorText: errorText,
-                      isDense: true,
-                    ),
-                    keyboardType:
-                        const TextInputType.numberWithOptions(decimal: true),
-                    inputFormatters: [DecimalInputFormatter()],
-                    onTap: onValueTap,
-                    onChanged: (_) => onValueChange(),
-                  ),
-                ),
-              ),
-              if (!isPercent) ...[
-                const SizedBox(width: AppSpacing.sm),
-                Expanded(
-                  flex: 2,
-                  child: isFromAccountMode
-                      ? InputDecorator(
-                          decoration: const InputDecoration(
-                            labelText: 'Валюта',
-                            helperText: 'из счёта',
-                            border: OutlineInputBorder(),
-                            prefixIcon: Icon(AppIcons.lock_outline, size: 16),
-                            isDense: true,
-                          ),
-                          child: Text(
-                            currency,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        )
-                      : DropdownButtonFormField<String>(
-                          initialValue: currencies.contains(currency)
-                              ? currency
-                              : transferCurrency,
-                          isExpanded: true,
-                          decoration: const InputDecoration(
-                            labelText: 'Валюта',
-                            border: OutlineInputBorder(),
-                            isDense: true,
-                          ),
-                          items: currencies
-                              .map((c) => DropdownMenuItem(
-                                    value: c,
-                                    child: Row(
-                                      children: [
-                                        Text(CurrencyUtils.flag(c)),
-                                        const SizedBox(width: 6),
-                                        Text(c),
-                                      ],
-                                    ),
-                                  ))
-                              .toList(),
-                          onChanged: (v) {
-                            if (v != null) onCurrencyChanged(v);
-                          },
-                        ),
-                ),
-              ],
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Переключатель режима списания комиссии.
-///
-/// В UI оставлены только два режима — этого хватает для всей бухгалтерии:
-///   • [CommissionMode.fromTransfer] — комиссия удерживается из суммы перевода.
-///   • [CommissionMode.fromAccount]  — комиссия списывается с отдельного счёта
-///     филиала (валюта берётся из этого счёта автоматически).
-///
-/// Режимы [CommissionMode.fromSender] / [CommissionMode.toReceiver] остаются
-/// в enum (исторические переводы и серверные RPC), но в форме создания не
-/// показываются — это путало операторов.
-class _CommissionModePicker extends StatelessWidget {
-  const _CommissionModePicker({
-    required this.mode,
-    required this.onChanged,
-  });
-
-  final CommissionMode mode;
-  final ValueChanged<CommissionMode> onChanged;
-
-  static const _visibleModes = [
-    CommissionMode.fromTransfer,
-    CommissionMode.fromAccount,
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final selected = _visibleModes.contains(mode) ? mode : CommissionMode.fromTransfer;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Режим комиссии',
-          style: TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.4,
-            color: scheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 6),
-        SegmentedButton<CommissionMode>(
-          segments: _visibleModes
-              .map((m) => ButtonSegment<CommissionMode>(
-                    value: m,
-                    label: Text(
-                      m == CommissionMode.fromTransfer
-                          ? 'Внутри перевода'
-                          : 'На отдельный счёт',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    icon: Icon(
-                      m == CommissionMode.fromTransfer
-                          ? Icons.call_merge
-                          : Icons.account_balance_wallet_outlined,
-                      size: 16,
-                    ),
-                  ))
-              .toList(),
-          selected: {selected},
-          onSelectionChanged: (v) => onChanged(v.first),
-          showSelectedIcon: false,
-          style: ButtonStyle(
-            visualDensity: VisualDensity.compact,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            padding: WidgetStateProperty.all(
-              const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          selected.description,
-          style: TextStyle(
-            fontSize: 11,
-            color: scheme.onSurfaceVariant,
           ),
         ),
       ],
@@ -3133,8 +2619,6 @@ class _CommissionModePicker extends StatelessWidget {
   }
 }
 
-/// Read-only визуальное поле для валюты перевода. Берётся из выбранного
-/// from-account и не редактируется отдельно от него.
 class _LockedCurrencyField extends StatelessWidget {
   const _LockedCurrencyField({
     required this.label,
@@ -3183,12 +2667,15 @@ class _LockedCurrencyField extends StatelessWidget {
   }
 }
 
-String _formatInsufficientFundsError(String msg) {
+/// Серверное «Insufficient funds. Available: X, required: Y» → по-русски,
+/// суммы — с копейками валюты счёта.
+String _formatInsufficientFundsError(String msg, String currency) {
   final match = RegExp(r'Available:\s*([\d.]+),\s*required:\s*([\d.]+)', caseSensitive: false).firstMatch(msg);
   if (match != null) {
-    final avail = double.tryParse(match.group(1) ?? '0') ?? 0;
-    final req = double.tryParse(match.group(2) ?? '0') ?? 0;
-    return 'Недостаточно средств. Доступно: ${avail.toStringAsFixed(0)}, требуется: ${req.toStringAsFixed(0)}';
+    final avail = Decimal.tryParse(match.group(1) ?? '0') ?? Decimal.zero;
+    final req = Decimal.tryParse(match.group(2) ?? '0') ?? Decimal.zero;
+    return 'Недостаточно средств: доступно ${MoneyFormat.format(avail, currency, exact: true)}, '
+        'нужно ${MoneyFormat.format(req, currency, exact: true)}';
   }
   if (msg.toLowerCase().contains('insufficient')) {
     return 'Недостаточно средств на счёте';
@@ -3198,263 +2685,6 @@ String _formatInsufficientFundsError(String msg) {
 
 /// Дилерская модель: toggle + поля buy/sell rate + base + live preview
 /// spread. Идентичен по UX с partner_transfer_dialog._DealerModeToggle.
-class _DealerModeBlock extends StatelessWidget {
-  const _DealerModeBlock({
-    required this.enabled,
-    required this.onToggle,
-    required this.baseCurrency,
-    required this.sourceCurrency,
-    required this.onBaseChanged,
-    required this.buyCtrl,
-    required this.sellCtrl,
-    required this.onRateChanged,
-    required this.spreadPreview,
-  });
-  final bool enabled;
-  final ValueChanged<bool> onToggle;
-  final String baseCurrency;
-  final String sourceCurrency;
-  final ValueChanged<String> onBaseChanged;
-  final TextEditingController buyCtrl;
-  final TextEditingController sellCtrl;
-  final VoidCallback onRateChanged;
-  final double spreadPreview;
-
-  static const _bases = ['USD', 'EUR', 'RUB', 'UZS', 'KZT'];
-
-  /// Тянет последний рыночный курс из exchange_rates: base → sourceCurrency.
-  /// Если пара есть напрямую → подставляет в buyCtrl. Если только обратная
-  /// (sourceCurrency → base) → инвертирует.
-  Future<void> _fillMarketRate(BuildContext context) async {
-    if (baseCurrency == sourceCurrency) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final direct = await sl<ExchangeRateRepository>()
-          .getLatestRate(baseCurrency, sourceCurrency)
-          .then((r) => r.fold((_) => null, (v) => v));
-      double? rate = (direct?.rate ?? 0) > 0 ? direct!.rate : null;
-      if (rate == null) {
-        final inverse = await sl<ExchangeRateRepository>()
-            .getLatestRate(sourceCurrency, baseCurrency)
-            .then((r) => r.fold((_) => null, (v) => v));
-        if ((inverse?.rate ?? 0) > 0) rate = 1 / inverse!.rate;
-      }
-      if (rate == null || rate <= 0) {
-        messenger.showSnackBar(SnackBar(
-          content: Text(
-              'Нет курса $baseCurrency → $sourceCurrency. Добавь в «Курсы валют».'),
-          backgroundColor: AppColors.warning,
-          behavior: SnackBarBehavior.floating,
-        ));
-        return;
-      }
-      buyCtrl.text =
-          rate == rate.roundToDouble() ? rate.toStringAsFixed(0) : rate.toString();
-      // Sell обычно ниже buy на маржу — оставляем пустым чтобы оператор
-      // ввёл вручную (или подставил такой же если без spread).
-      onRateChanged();
-      messenger.showSnackBar(SnackBar(
-        content: Text('Buy подставлен: 1 $baseCurrency = $rate $sourceCurrency'),
-        backgroundColor: Colors.green.shade700,
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
-      ));
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(
-        content: Text('Не удалось получить курс: $e'),
-        backgroundColor: AppColors.error,
-      ));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
-      decoration: BoxDecoration(
-        color: enabled
-            ? scheme.primary.withValues(alpha: 0.06)
-            : scheme.surfaceContainerHighest.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-        border: Border.all(
-          color: enabled
-              ? scheme.primary.withValues(alpha: 0.25)
-              : scheme.outline.withValues(alpha: 0.15),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Switch(
-                value: enabled,
-                onChanged: onToggle,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              const SizedBox(width: AppSpacing.xs),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      'Дилерская модель (учёт курсовой прибыли)',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: enabled ? scheme.primary : null,
-                      ),
-                    ),
-                    Text(
-                      enabled
-                          ? 'Buy rate (что говорим клиенту) / Sell rate (внутренний) → spread profit'
-                          : 'Включи если у тебя есть внутренний курс отличный от клиентского',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          if (enabled) ...[
-            const SizedBox(height: AppSpacing.sm),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  flex: 2,
-                  child: DropdownButtonFormField<String>(
-                    initialValue:
-                        _bases.contains(baseCurrency) ? baseCurrency : 'USD',
-                    isExpanded: true,
-                    isDense: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Base',
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    items: _bases
-                        .map((c) => DropdownMenuItem(
-                              value: c,
-                              child: Text(c,
-                                  style: const TextStyle(fontSize: 13)),
-                            ))
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) onBaseChanged(v);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: buyCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true),
-                    inputFormatters: [DecimalInputFormatter()],
-                    onChanged: (_) => onRateChanged(),
-                    decoration: InputDecoration(
-                      labelText: 'Buy rate',
-                      helperText: '1 $baseCurrency = X $sourceCurrency',
-                      isDense: true,
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: sellCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true),
-                    inputFormatters: [DecimalInputFormatter()],
-                    onChanged: (_) => onRateChanged(),
-                    decoration: InputDecoration(
-                      labelText: 'Sell rate',
-                      helperText: '1 $baseCurrency = Y $sourceCurrency',
-                      isDense: true,
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: baseCurrency == sourceCurrency
-                    ? null
-                    : () => _fillMarketRate(context),
-                icon: const Icon(AppIcons.refresh, size: 14),
-                label: const Text('Подставить рыночный курс',
-                    style: TextStyle(fontSize: 11)),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 6, vertical: 0),
-                ),
-              ),
-            ),
-            if (spreadPreview.abs() > 0.005) ...[
-              const SizedBox(height: AppSpacing.sm),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.sm, vertical: 6),
-                decoration: BoxDecoration(
-                  color: spreadPreview > 0
-                      ? Colors.green.withValues(alpha: 0.1)
-                      : Colors.red.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(AppSpacing.radiusSm),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      spreadPreview > 0
-                          ? Icons.trending_up
-                          : Icons.trending_down,
-                      size: 16,
-                      color: spreadPreview > 0
-                          ? Colors.green.shade700
-                          : Colors.red.shade700,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        spreadPreview > 0
-                            ? 'Прибыль с курса: +${spreadPreview.toStringAsFixed(0)} $sourceCurrency'
-                            : 'Убыток с курса: ${spreadPreview.toStringAsFixed(0)} $sourceCurrency',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: spreadPreview > 0
-                              ? Colors.green.shade800
-                              : Colors.red.shade800,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-// ─── Hero-layout helper widgets ──────────────────────────────────
-
 class _HeroSectionHeading extends StatelessWidget {
   const _HeroSectionHeading({
     required this.title,

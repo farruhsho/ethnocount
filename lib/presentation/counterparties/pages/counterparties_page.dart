@@ -13,9 +13,10 @@ import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/icons/app_icons.dart';
 import 'package:ethnocount/core/utils/branch_access.dart';
 import 'package:ethnocount/core/utils/currency_utils.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
-import 'package:ethnocount/core/utils/phone_input_formatter.dart';
+import 'package:ethnocount/presentation/approvals/widgets/reason_confirm_dialog.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit_style.dart';
 import 'package:ethnocount/presentation/counterparties/widgets/account_option.dart';
 import 'package:ethnocount/presentation/counterparties/widgets/partner_transfer_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/attach_transfer_to_partner_dialog.dart';
@@ -44,7 +45,7 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
   List<_Counterparty> _list = const [];
   _Counterparty? _selected;
   bool _loading = true;
-  String? _error;
+  Object? _error;
   List<_CounterpartyTx> _tx = const [];
   bool _txLoading = false;
 
@@ -140,7 +141,7 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
     } catch (e) {
       setState(() {
         _loading = false;
-        _error = _humanizeLoadError(e);
+        _error = e;
       });
     }
   }
@@ -176,7 +177,7 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
       if (!mounted) return;
       messenger.clearSnackBars();
       messenger.showSnackBar(SnackBar(
-        content: Text('Не удалось экспортировать: $e'),
+        content: Text('Не удалось экспортировать: ${humanizeError(e)}'),
         backgroundColor: AppColors.error,
       ));
     }
@@ -239,6 +240,15 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
       return;
     }
     final goingToArchive = c.isActive;
+    // F6: партнёра с открытым сальдо архивировать нельзя — иначе долг
+    // «исчезнет» из списка, но останется в учёте.
+    if (goingToArchive) {
+      final open = _openSaldo(c);
+      if (open.isNotEmpty) {
+        await _showArchiveBlocked(c, open);
+        return;
+      }
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -248,7 +258,8 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
         content: Text(
           goingToArchive
               ? '${c.name} больше не появится в списке для новых переводов. '
-                  'История останется. Можно вернуть из архива в любой момент.'
+                  'Сальдо закрыто по всем валютам. История останется. '
+                  'Можно вернуть из архива в любой момент.'
               : '${c.name} снова станет доступен для новых переводов.',
         ),
         actions: [
@@ -277,41 +288,120 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Не удалось: $e'),
+        content: Text(humanizeError(e)),
         backgroundColor: AppColors.error,
       ));
     }
   }
 
-  /// Превращает технический Postgrest/network error в человекочитаемое
-  /// сообщение. Главные кейсы:
-  ///  • `42P01` / `does not exist` → таблица `counterparties` ещё не
-  ///    создана: миграция 029_counterparties.sql не применена.
-  ///  • `42883` → RPC `record_counterparty_op` старой сигнатуры: 033 не
-  ///    применена.
-  ///  • timeout / семафор → сеть/Supabase.
-  String _humanizeLoadError(Object e) {
-    final s = e.toString();
-    if (s.contains('does not exist') ||
-        s.contains('relation "public.counterparties"') ||
-        s.contains('42P01')) {
-      return 'Таблица «counterparties» ещё не создана в базе.\n\n'
-          'Примените миграции 029_counterparties.sql и 033_partner_transfers.sql '
-          'через «supabase db push» или Supabase Dashboard → SQL Editor. '
-          'Без них раздел «Партнёры» работать не может.';
+  /// Незакрытое сальдо партнёра по валютам (|сальдо| ≥ 0.005, как в
+  /// карточке «Текущее сальдо»), от большего долга к меньшему.
+  List<MapEntry<String, double>> _openSaldo(_Counterparty c) =>
+      c.saldo.entries.where((e) => e.value.abs() >= 0.005).toList()
+        ..sort((a, b) => b.value.abs().compareTo(a.value.abs()));
+
+  /// Объясняет, почему архивировать нельзя, и предлагает записать расчёт
+  /// по первой незакрытой валюте.
+  Future<void> _showArchiveBlocked(
+    _Counterparty c,
+    List<MapEntry<String, double>> open,
+  ) async {
+    final canSettle = context.read<AuthBloc>().state.user != null;
+    final settle = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(AppIcons.lock_outline, color: AppColors.warning, size: 22),
+              const SizedBox(width: AppSpacing.sm),
+              const Expanded(child: Text('Сначала закройте расчёт')),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'У партнёра «${c.name}» не закрыто сальдо. Архивировать '
+                  'можно только партнёра с нулевым сальдо по всем валютам — '
+                  'иначе долг пропадёт из списка, но останется в учёте.',
+                  style: const TextStyle(fontSize: 13, height: 1.4),
+                ),
+                const SizedBox(height: AppSpacing.md),
+                for (final e in open)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 48,
+                          child: Text(
+                            e.key.toUpperCase(),
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          MoneyFormat.formatDouble(e.value, e.key,
+                              exact: true, signed: true),
+                          style: FormKitStyle.amount(
+                            ctx,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: e.value > 0
+                                ? FormKitStyle.positive(ctx)
+                                : FormKitStyle.negative(ctx),
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.sm),
+                        Expanded(
+                          child: Text(
+                            e.value > 0 ? 'он должен нам' : 'мы должны ему',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  'Запишите расчёт («Рассчитаться») по каждой валюте, '
+                  'затем повторите архивацию.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Закрыть'),
+            ),
+            if (canSettle && c.isActive)
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(ctx, true),
+                icon: const Icon(AppIcons.swap_horiz, size: 18),
+                label: Text('Записать расчёт (${open.first.key.toUpperCase()})'),
+              ),
+          ],
+        );
+      },
+    );
+    if (settle == true && mounted) {
+      await _openSettleDialog(c, open.first.key, open.first.value);
     }
-    if (s.contains('PGRST202') || s.contains('42883')) {
-      return 'RPC «record_counterparty_op» отсутствует или со старой '
-          'сигнатурой.\n\nПрименённая миграция 029 без 033 даёт устаревший '
-          'вариант. Запустите 033_partner_transfers.sql.';
-    }
-    if (s.contains('Превышен таймаут') ||
-        s.contains('TimeoutException') ||
-        s.contains('semaphore')) {
-      return 'Превышен сетевой таймаут. Проверьте интернет/VPN — Supabase '
-          'недоступен. Нажмите «Обновить» через несколько секунд.';
-    }
-    return 'Не удалось загрузить партнёров: $s';
   }
 
   Future<void> _loadTx(_Counterparty c) async {
@@ -534,7 +624,7 @@ class _CounterpartiesPageState extends State<CounterpartiesPage> {
         child: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? _LoadErrorView(message: _error!, onRetry: _load)
+              ? _LoadErrorView(error: _error!, onRetry: _load)
               : _list.isEmpty
                   ? _EmptyView(canManage: canManage, onCreate: _openCreateDialog)
                   : visible.isEmpty
@@ -1421,6 +1511,7 @@ class _PartnerProfitPanelState extends State<_PartnerProfitPanel> {
   List<_ProfitRow> _rows = const [];
   bool _loading = true;
   bool _migrationMissing = false;
+  Object? _loadError;
 
   @override
   void initState() {
@@ -1438,6 +1529,7 @@ class _PartnerProfitPanelState extends State<_PartnerProfitPanel> {
     setState(() {
       _loading = true;
       _migrationMissing = false;
+      _loadError = null;
     });
     try {
       final start = _period.startDate?.toUtc().toIso8601String();
@@ -1465,7 +1557,10 @@ class _PartnerProfitPanelState extends State<_PartnerProfitPanel> {
         _migrationMissing = s.contains('PGRST') ||
             s.contains('42883') ||
             s.contains('does not exist');
-        if (!_migrationMissing) _rows = const [];
+        if (!_migrationMissing) {
+          _rows = const [];
+          _loadError = e;
+        }
       });
     }
   }
@@ -1492,7 +1587,7 @@ class _PartnerProfitPanelState extends State<_PartnerProfitPanel> {
         children: [
           Row(
             children: [
-              Icon(Icons.trending_up, size: 18, color: scheme.primary),
+              Icon(AppIcons.trending_up, size: 18, color: scheme.primary),
               const SizedBox(width: 6),
               Text(
                 'Прибыль с партнёра',
@@ -1553,6 +1648,12 @@ class _PartnerProfitPanelState extends State<_PartnerProfitPanel> {
             )
           else if (_migrationMissing)
             _MigrationMissingHint()
+          else if (_loadError != null)
+            FormErrorBanner(
+              error: _loadError,
+              title: 'Прибыль не загружена',
+              onRetry: _load,
+            )
           else if (_rows.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1743,7 +1844,8 @@ class _MigrationMissingHint extends StatelessWidget {
           const SizedBox(width: 6),
           const Expanded(
             child: Text(
-              'Применить миграцию 036 чтобы видеть прибыль с курса и комиссии.',
+              'Отчёт о прибыли с курса и комиссии пока недоступен на сервере. '
+              'Сообщите администратору.',
               style: TextStyle(fontSize: 11),
             ),
           ),
@@ -1944,7 +2046,7 @@ class _SaldoCard extends StatelessWidget {
               if (nonZero.isNotEmpty && onSettle != null)
                 TextButton.icon(
                   onPressed: () => onSettle!(nonZero.first.key, nonZero.first.value),
-                  icon: const Icon(Icons.handshake_outlined, size: 16),
+                  icon: const Icon(AppIcons.swap_horiz, size: 16),
                   label: const Text('Рассчитаться',
                       style: TextStyle(fontSize: 12)),
                   style: TextButton.styleFrom(
@@ -1984,7 +2086,7 @@ class _SaldoCard extends StatelessWidget {
             ),
           const SizedBox(height: 8),
           Text(
-            '+ он должен нам · − мы должны ему · «Рассчитаться» открывает settle',
+            '+ он должен нам · − мы должны ему · «Рассчитаться» — записать расчёт',
             style: TextStyle(
               fontSize: 10.5,
               color: scheme.onSurfaceVariant,
@@ -2070,8 +2172,8 @@ class _SaldoRow extends StatelessWidget {
                 onPressed: onSettle,
                 icon: Icon(
                   positive
-                      ? Icons.arrow_downward_rounded
-                      : Icons.arrow_upward_rounded,
+                      ? AppIcons.arrow_downward
+                      : AppIcons.arrow_upward,
                   size: 16,
                   color: color,
                 ),
@@ -2289,7 +2391,7 @@ class _TxTile extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(56, 0, 16, 6),
             child: Row(
               children: [
-                Icon(Icons.trending_up,
+                Icon(AppIcons.trending_up,
                     size: 12, color: Colors.green.shade700),
                 const SizedBox(width: 4),
                 Text(
@@ -2323,7 +2425,7 @@ class _TxTile extends StatelessWidget {
               child: Row(
                 children: [
                   Icon(
-                    positive ? Icons.trending_up : Icons.trending_down,
+                    positive ? AppIcons.trending_up : AppIcons.arrow_downward,
                     size: 12,
                     color: positive
                         ? Colors.green.shade700
@@ -2417,93 +2519,66 @@ Future<bool> _confirmAndDelete(
   String? transactionCode,
 ) async {
   final messenger = ScaffoldMessenger.of(context);
-  final reasonCtrl = TextEditingController();
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Row(
-        children: [
-          Icon(AppIcons.warning_amber, color: AppColors.error, size: 22),
-          const SizedBox(width: 8),
-          const Expanded(child: Text('Удалить партнёрский перевод?')),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            transactionCode == null
-                ? 'Перевод будет полностью удалён.'
-                : 'Перевод $transactionCode будет полностью удалён.',
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Что произойдёт:\n'
-            '• Деньги вернутся на счёт-источник\n'
-            '• Комиссия (если была списана на отдельный счёт) откатится\n'
-            '• Saldo партнёра откатится назад\n'
-            '• Запись из истории операций исчезнет\n'
-            '• Снимок останется в deleted_transfers для аудита',
-            style: TextStyle(fontSize: 12),
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          TextField(
-            controller: reasonCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Причина (опционально)',
-              border: OutlineInputBorder(),
-              isDense: true,
-            ),
-            maxLines: 2,
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('Отмена'),
-        ),
-        FilledButton.icon(
-          style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-          onPressed: () => Navigator.pop(ctx, true),
-          icon: const Icon(AppIcons.delete_forever, size: 18),
-          label: const Text('Удалить'),
-        ),
-      ],
-    ),
+  final reason = await showReasonConfirmDialog(
+    context,
+    title: 'Удалить партнёрский перевод?',
+    message: transactionCode == null
+        ? 'Перевод будет полностью удалён.'
+        : 'Перевод $transactionCode будет полностью удалён.',
+    consequences: const [
+      'Деньги вернутся на счёт-источник',
+      'Комиссия (если была списана на отдельный счёт) откатится',
+      'Сальдо партнёра откатится назад',
+      'Запись из истории операций исчезнет',
+      'Снимок перевода останется в журнале удалений для аудита',
+    ],
+    confirmLabel: 'Удалить',
+    confirmIcon: AppIcons.delete_forever,
+    destructive: true,
+    reasonLabel: 'Причина удаления',
+    quickReasons: const [
+      'Ошибка в сумме',
+      'Дубль',
+      'Клиент отказался',
+      'Не тот партнёр',
+    ],
+    errorTitle: 'Перевод не удалён',
+    onConfirm: (reason) async {
+      try {
+        await Supabase.instance.client.rpc('delete_transfer', params: {
+          'p_transfer_id': transferId,
+          'p_reason': reason,
+        });
+      } catch (e) {
+        final s = e.toString();
+        if (s.contains('Бухгалтер может')) {
+          throw HumanError(
+            message: 'Бухгалтер не может удалить этот перевод — только '
+                'Director/Creator.',
+            kind: HumanErrorKind.permission,
+            details: s,
+          );
+        }
+        if (s.contains('требует ручного rollback')) {
+          throw HumanError(
+            message: 'Перевод уже подтверждён или выдан — удаление '
+                'недоступно. Используйте отмену или откат выдачи.',
+            kind: HumanErrorKind.validation,
+            details: s,
+          );
+        }
+        rethrow;
+      }
+    },
   );
-  if (confirmed != true) return false;
-  try {
-    final params = <String, dynamic>{'p_transfer_id': transferId};
-    if (reasonCtrl.text.trim().isNotEmpty) {
-      params['p_reason'] = reasonCtrl.text.trim();
-    }
-    await Supabase.instance.client.rpc('delete_transfer', params: params);
-    messenger.showSnackBar(SnackBar(
-      content: Text(transactionCode == null
-          ? 'Перевод удалён'
-          : 'Перевод $transactionCode удалён'),
-      backgroundColor: Colors.green.shade700,
-    ));
-    return true;
-  } catch (e) {
-    final s = e.toString();
-    final msg = s.contains('PGRST') || s.contains('42883')
-        ? 'RPC delete_transfer не найден. Примените миграцию 039.'
-        : s.contains('Бухгалтер может')
-            ? 'Бухгалтер не может удалить этот перевод. Только Director/Creator.'
-            : s.contains('требует ручного rollback')
-                ? 'Confirmed/withCourier/delivered (обычные) уже задействуют счёт получателя.'
-                : 'Не удалось удалить: $s';
-    messenger.showSnackBar(SnackBar(
-      content: Text(msg),
-      backgroundColor: AppColors.error,
-      duration: const Duration(seconds: 6),
-    ));
-    return false;
-  }
+  if (reason == null) return false;
+  messenger.showSnackBar(SnackBar(
+    content: Text(transactionCode == null
+        ? 'Перевод удалён'
+        : 'Перевод $transactionCode удалён'),
+    backgroundColor: Colors.green.shade700,
+  ));
+  return true;
 }
 
 /// Диалог проставления buy_rate/sell_rate/base_currency для уже
@@ -2535,7 +2610,9 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
   final _note = TextEditingController();
   String _baseCurrency = 'USD';
   bool _saving = false;
-  String? _error;
+  Object? _error;
+  String? _buyError;
+  String? _sellError;
 
   static const _bases = ['USD', 'EUR', 'RUB', 'UZS', 'KZT'];
 
@@ -2547,10 +2624,13 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
     super.dispose();
   }
 
-  double get _buyRate =>
-      double.tryParse(_buy.text.replaceAll(',', '.')) ?? 0;
-  double get _sellRate =>
-      double.tryParse(_sell.text.replaceAll(',', '.')) ?? 0;
+  static double _parseRate(String text) =>
+      MoneyParser.tryParse(text, maxFractionDigits: Rate.maxFractionDigits)
+          ?.toDouble() ??
+      0;
+
+  double get _buyRate => _parseRate(_buy.text);
+  double get _sellRate => _parseRate(_sell.text);
 
   /// spread в валюте перевода. Тот же расчёт что в БД-функции
   /// `private.calc_spread_profit` — клиент-side preview.
@@ -2561,17 +2641,24 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
   }
 
   Future<void> _submit() async {
-    if (_buyRate <= 0) {
-      setState(() => _error = 'buy rate должен быть > 0');
-      return;
-    }
-    if (_sellRate <= 0) {
-      setState(() => _error = 'sell rate должен быть > 0');
+    final buyErr = _buyRate > 0
+        ? null
+        : 'Укажите курс приёма: 1 $_baseCurrency = … ${widget.currency}';
+    final sellErr = _sellRate > 0
+        ? null
+        : 'Укажите курс расчёта: 1 $_baseCurrency = … ${widget.currency}';
+    if (buyErr != null || sellErr != null) {
+      setState(() {
+        _buyError = buyErr;
+        _sellError = sellErr;
+      });
       return;
     }
     setState(() {
       _saving = true;
       _error = null;
+      _buyError = null;
+      _sellError = null;
     });
     try {
       await Supabase.instance.client.rpc('backfill_transfer_rates', params: {
@@ -2585,14 +2672,15 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
       Navigator.of(context).pop(true);
     } catch (e) {
       if (!mounted) return;
-      final s = e.toString();
       setState(() {
         _saving = false;
-        _error = s.contains('PGRST') || s.contains('42883')
-            ? 'RPC backfill_transfer_rates не найден. Примените миграцию 038.'
-            : s.contains('Только Creator')
-                ? 'Курсы может проставлять только Creator/Director.'
-                : s;
+        _error = e.toString().contains('Только Creator')
+            ? HumanError(
+                message: 'Курсы может проставлять только Creator/Director.',
+                kind: HumanErrorKind.permission,
+                details: e.toString(),
+              )
+            : e;
       });
     }
   }
@@ -2600,7 +2688,10 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           const Icon(AppIcons.tune, size: 22),
@@ -2631,9 +2722,9 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                       BorderRadius.circular(AppSpacing.radiusSm),
                 ),
                 child: Text(
-                  'Сумма перевода: ${widget.amount.formatCurrency()} ${widget.currency}\n'
-                  'Backfill дописывает курсы для аналитики. '
-                  'Saldo и журнал не изменятся.',
+                  'Сумма перевода: ${MoneyFormat.formatDouble(widget.amount, widget.currency, exact: true)}\n'
+                  'Курсы дописываются только для аналитики прибыли. '
+                  'Сальдо и журнал не изменятся.',
                   style: const TextStyle(fontSize: 12),
                 ),
               ),
@@ -2668,7 +2759,7 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                 Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Text(
-                    'Базовая валюта = валюта перевода → spread всегда 0.',
+                    'Базовая валюта = валюта перевода → спред всегда 0.',
                     style: TextStyle(
                       fontSize: 11,
                       color: AppColors.warning,
@@ -2684,15 +2775,17 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                       keyboardType: const TextInputType.numberWithOptions(
                           decimal: true),
                       inputFormatters: [
-                        DecimalInputFormatter(),
-                        FilteringTextInputFormatter.allow(
-                            RegExp(r'[0-9.,]')),
+                        MoneyInputFormatter(
+                            maxFractionDigits: Rate.maxFractionDigits),
                       ],
-                      onChanged: (_) => setState(() {}),
+                      style: FormKitStyle.amount(context),
+                      onChanged: (_) => setState(() => _buyError = null),
                       decoration: InputDecoration(
                         labelText: 'Наш курс приёма (buy)',
                         helperText:
                             '1 $_baseCurrency = X ${widget.currency}',
+                        errorText: _buyError,
+                        errorMaxLines: 2,
                         border: const OutlineInputBorder(),
                         prefixIcon: const Icon(
                             AppIcons.arrow_downward,
@@ -2707,15 +2800,17 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                       keyboardType: const TextInputType.numberWithOptions(
                           decimal: true),
                       inputFormatters: [
-                        DecimalInputFormatter(),
-                        FilteringTextInputFormatter.allow(
-                            RegExp(r'[0-9.,]')),
+                        MoneyInputFormatter(
+                            maxFractionDigits: Rate.maxFractionDigits),
                       ],
-                      onChanged: (_) => setState(() {}),
+                      style: FormKitStyle.amount(context),
+                      onChanged: (_) => setState(() => _sellError = null),
                       decoration: InputDecoration(
                         labelText: 'Курс расчёта (sell)',
                         helperText:
                             '1 $_baseCurrency = Y ${widget.currency}',
+                        errorText: _sellError,
+                        errorMaxLines: 2,
                         border: const OutlineInputBorder(),
                         prefixIcon: const Icon(
                             AppIcons.arrow_upward,
@@ -2754,10 +2849,10 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                     children: [
                       Icon(
                         _spread > 0
-                            ? Icons.trending_up
+                            ? AppIcons.trending_up
                             : (_spread < 0
-                                ? Icons.trending_down
-                                : Icons.trending_flat),
+                                ? AppIcons.arrow_downward
+                                : AppIcons.remove),
                         size: 18,
                         color: _spread > 0
                             ? Colors.green.shade700
@@ -2772,7 +2867,7 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                               ? 'Прибыль с курса: +${_spread.formatCurrency()} ${widget.currency}'
                               : _spread < 0
                                   ? 'Убыток с курса: ${_spread.formatCurrency()} ${widget.currency}'
-                                  : 'Spread = 0 (одинаковая валюта или одинаковые курсы)',
+                                  : 'Спред = 0 (одинаковая валюта или одинаковые курсы)',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -2789,16 +2884,11 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
                 ),
               if (_error != null) ...[
                 const SizedBox(height: AppSpacing.sm),
-                Container(
-                  padding: const EdgeInsets.all(AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius:
-                        BorderRadius.circular(AppSpacing.radiusSm),
-                  ),
-                  child: Text(_error!,
-                      style: TextStyle(
-                          color: AppColors.error, fontSize: 12)),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Курсы не сохранены',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
                 ),
               ],
             ],
@@ -2822,21 +2912,20 @@ class _BackfillRatesDialogState extends State<_BackfillRatesDialog> {
           label: const Text('Сохранить'),
         ),
       ],
+    ),
     );
   }
 }
 
-/// Карточка ошибки загрузки списка. Главный случай — отсутствующая
-/// миграция, поэтому показываем не «голый» exception, а понятный текст
-/// с инструкцией и кнопкой «Повторить».
+/// Карточка ошибки загрузки списка: человеческий текст (без имён RPC и
+/// номеров миграций), «Подробнее» для поддержки и кнопка «Повторить».
 class _LoadErrorView extends StatelessWidget {
-  const _LoadErrorView({required this.message, required this.onRetry});
-  final String message;
+  const _LoadErrorView({required this.error, required this.onRetry});
+  final Object error;
   final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
@@ -2844,51 +2933,30 @@ class _LoadErrorView extends StatelessWidget {
           padding: const EdgeInsets.all(AppSpacing.lg),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
-                width: 64,
-                height: 64,
-                decoration: BoxDecoration(
-                  color: AppColors.error.withValues(alpha: 0.12),
-                  shape: BoxShape.circle,
+              Center(
+                child: Container(
+                  width: 64,
+                  height: 64,
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withValues(alpha: 0.12),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(AppIcons.warning_amber,
+                      color: AppColors.error, size: 32),
                 ),
-                child: Icon(AppIcons.warning_amber,
-                    color: AppColors.error, size: 32),
               ),
               const SizedBox(height: AppSpacing.md),
               Text(
-                'Раздел недоступен',
+                'Не удалось загрузить партнёров',
+                textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.titleLarge?.copyWith(
                       fontWeight: FontWeight.w800,
                     ),
               ),
               const SizedBox(height: AppSpacing.sm),
-              Container(
-                padding: const EdgeInsets.all(AppSpacing.md),
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                  borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                  border: Border.all(
-                    color: scheme.outline.withValues(alpha: 0.2),
-                  ),
-                ),
-                child: Text(
-                  message,
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.5,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  textAlign: TextAlign.left,
-                ),
-              ),
-              const SizedBox(height: AppSpacing.md),
-              FilledButton.icon(
-                onPressed: onRetry,
-                icon: const Icon(AppIcons.refresh),
-                label: const Text('Повторить'),
-              ),
+              FormErrorBanner(error: error, onRetry: onRetry),
             ],
           ),
         ),
@@ -2953,6 +3021,97 @@ const _kPopularCities = <String>[
   'Минск', 'Киев',
 ];
 
+/// Страна телефона по умолчанию — по городу партнёра (если город из
+/// известных), иначе Россия: большинство партнёров работают в городах РФ.
+/// Номер, начатый с «+», PhoneField распознаёт сам.
+PhoneCountry _phoneCountryForCity(String city) {
+  final c = city.trim().toLowerCase();
+  const byCity = <String, PhoneCountry>{
+    'ташкент': PhoneCountry.uz,
+    'самарканд': PhoneCountry.uz,
+    'бухара': PhoneCountry.uz,
+    'андижан': PhoneCountry.uz,
+    'фергана': PhoneCountry.uz,
+    'наманган': PhoneCountry.uz,
+    'бишкек': PhoneCountry.kg,
+    'ош': PhoneCountry.kg,
+    'алматы': PhoneCountry.kz,
+    'астана': PhoneCountry.kz,
+    'шымкент': PhoneCountry.kz,
+    'душанбе': PhoneCountry.tj,
+    'худжанд': PhoneCountry.tj,
+    'дубай': PhoneCountry.ae,
+    'стамбул': PhoneCountry.tr,
+    'анкара': PhoneCountry.tr,
+  };
+  return byCity[c] ?? PhoneCountry.ru;
+}
+
+/// Проверка поля «Комиссия партнёра %»: пусто — без комиссии, иначе
+/// число 0…50 с точностью до сотых. «,» и «.» равноправны.
+String? _validateFeePercent(String? text) {
+  final t = (text ?? '').trim();
+  if (t.isEmpty) return null;
+  final r = MoneyParser.parse(t, maxFractionDigits: 2);
+  if (r.error == MoneyParseError.tooPrecise) {
+    return 'Не больше 2 знаков после точки';
+  }
+  if (!r.isOk) return 'Введите процент числом, например 1.5';
+  if (r.value! > Decimal.fromInt(50)) {
+    return 'Комиссия больше 50% — проверьте значение. Если так и задумано, '
+        'согласуйте с директором.';
+  }
+  return null;
+}
+
+/// Значение комиссии из поля (`null` — поле пустое).
+double? _parseFeePercent(String text) =>
+    MoneyParser.tryParse(text.trim(), maxFractionDigits: 2)?.toDouble();
+
+/// Проверка имени партнёра.
+String? _validatePartnerName(String? text) {
+  final t = (text ?? '').trim();
+  if (t.isEmpty) return 'Введите имя партнёра';
+  if (t.length < 2) return 'Имя должно быть длиннее 1 символа';
+  return null;
+}
+
+/// Ошибка сохранения партнёра: дубль имени — понятным текстом, остальное
+/// переводит FormErrorBanner (без имён RPC и миграций).
+Object _partnerSaveError(Object e) {
+  final s = e.toString();
+  if (s.contains('duplicate key') || s.contains('unique constraint')) {
+    return HumanError(
+      message: 'Партнёр с таким именем уже существует.',
+      kind: HumanErrorKind.duplicate,
+      details: s,
+    );
+  }
+  return e;
+}
+
+/// Поле комиссии партнёра (%), общее для создания и правки.
+Widget _feePercentField(TextEditingController controller,
+    {String? helperText}) {
+  return TextFormField(
+    controller: controller,
+    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+    inputFormatters: [MoneyInputFormatter(maxFractionDigits: 2)],
+    autovalidateMode: AutovalidateMode.onUserInteraction,
+    validator: _validateFeePercent,
+    decoration: InputDecoration(
+      labelText: 'Комиссия партнёра %',
+      hintText: 'Например: 1.5',
+      border: const OutlineInputBorder(),
+      prefixIcon: const Icon(AppIcons.percent, size: 20),
+      suffixText: '%',
+      helperText: helperText,
+      helperMaxLines: 2,
+      errorMaxLines: 3,
+    ),
+  );
+}
+
 class _CreateCounterpartyDialog extends StatefulWidget {
   const _CreateCounterpartyDialog();
 
@@ -2962,6 +3121,7 @@ class _CreateCounterpartyDialog extends StatefulWidget {
 }
 
 class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
+  final _formKey = GlobalKey<FormState>();
   final _name = TextEditingController();
   final _city = TextEditingController();
   final _phone = TextEditingController();
@@ -2972,7 +3132,11 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
   String? _homeBranchId;
   bool _attachToBranch = false;
   bool _saving = false;
-  String? _error;
+  Object? _error;
+
+  /// E.164 из PhoneField (onChanged) — с учётом выбранной флагом страны.
+  String? _phoneE164;
+  bool _phoneTouched = false;
 
   List<_BranchOption> _branches = const [];
   bool _loadingBranches = true;
@@ -3064,39 +3228,23 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
   }
 
   Future<void> _submit() async {
+    if (_saving) return;
+    if (!validateAppForm(_formKey)) return;
     final name = _name.text.trim();
-    if (name.isEmpty) {
-      setState(() => _error = 'Введите имя партнёра');
-      return;
-    }
-    if (name.length < 2) {
-      setState(() => _error = 'Имя должно быть длиннее 1 символа');
-      return;
-    }
-    double? fee;
-    final feeText = _feePercent.text.replaceAll(',', '.').trim();
-    if (feeText.isNotEmpty) {
-      fee = double.tryParse(feeText);
-      if (fee == null || fee < 0) {
-        setState(() => _error = 'Комиссия должна быть числом ≥ 0');
-        return;
-      }
-      if (fee > 50) {
-        setState(() => _error = 'Слишком большая комиссия: $fee%. '
-            'Если это намеренно — сначала свяжитесь с директором.');
-        return;
-      }
-    }
+    final fee = _parseFeePercent(_feePercent.text);
     setState(() {
       _saving = true;
       _error = null;
     });
     final params = <String, dynamic>{'p_name': name};
     final city = _city.text.trim();
-    final phone = _phone.text.replaceAll(' ', '').trim(); // E.164 без пробелов
+    final phone = _phoneTouched
+        ? _phoneE164
+        : PhoneField.e164Of(_phone.text,
+            defaultCountry: _phoneCountryForCity(city));
     final notes = _notes.text.trim();
     if (city.isNotEmpty) params['p_city'] = city;
-    if (phone.isNotEmpty) params['p_phone'] = phone;
+    if (phone != null && phone.isNotEmpty) params['p_phone'] = phone;
     if (notes.isNotEmpty) params['p_notes'] = notes;
     if (_canPickBranch && _attachToBranch && _homeBranchId != null) {
       params['p_home_branch_id'] = _homeBranchId;
@@ -3111,26 +3259,18 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _error = _humanizeCreateError(e);
+        _error = _partnerSaveError(e);
       });
     }
-  }
-
-  String _humanizeCreateError(Object e) {
-    final s = e.toString();
-    if (s.contains('duplicate key') || s.contains('unique constraint')) {
-      return 'Партнёр с таким именем уже существует.';
-    }
-    if (s.contains('PGRST') || s.contains('42883')) {
-      return 'RPC create_counterparty не найдена. Примените миграции 029/033.';
-    }
-    return 'Ошибка создания: $s';
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           const Icon(AppIcons.person_add, size: 22),
@@ -3141,13 +3281,18 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
+              TextFormField(
                 controller: _name,
                 textCapitalization: TextCapitalization.words,
+                autofocus: true,
+                autovalidateMode: AutovalidateMode.onUserInteraction,
+                validator: _validatePartnerName,
                 decoration: const InputDecoration(
                   labelText: 'Имя партнёра *',
                   hintText: 'Например: Тима из Москвы',
@@ -3167,7 +3312,7 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
                       .take(10);
                 },
                 onSelected: (v) {
-                  _city.text = v;
+                  setState(() => _city.text = v);
                 },
                 fieldViewBuilder:
                     (ctx, textCtrl, focusNode, onFieldSubmitted) {
@@ -3185,7 +3330,7 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
                       border: OutlineInputBorder(),
                       prefixIcon: Icon(AppIcons.business, size: 20),
                     ),
-                    onChanged: (v) => _city.text = v,
+                    onChanged: (v) => setState(() => _city.text = v),
                   );
                 },
                 optionsViewBuilder: (ctx, onSelected, options) {
@@ -3237,22 +3382,14 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
                 },
               ),
               const SizedBox(height: AppSpacing.sm),
-              // ── Телефон с автоформатом (E.164) ───────────────
-              TextField(
+              // ── Телефон: страна по городу, хранение в E.164 ──
+              PhoneField(
                 controller: _phone,
-                keyboardType: TextInputType.phone,
-                inputFormatters: [
-                  PhoneInputFormatter(),
-                  LengthLimitingTextInputFormatter(
-                      kPhoneMaxFormattedLength),
-                ],
-                decoration: const InputDecoration(
-                  labelText: 'Телефон',
-                  hintText: '+7 920 988 38 76',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.phone, size: 20),
-                  helperText: 'Сохраняем в международном формате (E.164)',
-                ),
+                defaultCountry: _phoneCountryForCity(_city.text),
+                onChanged: (e164) {
+                  _phoneTouched = true;
+                  _phoneE164 = e164;
+                },
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
@@ -3319,48 +3456,22 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
                 ],
               ],
               const SizedBox(height: AppSpacing.sm),
-              TextField(
-                controller: _feePercent,
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [
-                  DecimalInputFormatter(),
-                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-                ],
-                decoration: const InputDecoration(
-                  labelText: 'Комиссия партнёра %',
-                  hintText: 'Например: 1.5',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.percent, size: 20),
-                  suffixText: '%',
-                  helperText:
-                      'Автоматически подставится как комиссия в форме перевода через партнёра',
-                ),
+              _feePercentField(
+                _feePercent,
+                helperText: 'Автоматически подставится как комиссия в форме '
+                    'перевода через партнёра',
               ),
               if (_error != null) ...[
                 const SizedBox(height: AppSpacing.sm),
-                Container(
-                  padding: const EdgeInsets.all(AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius:
-                        BorderRadius.circular(AppSpacing.radiusSm),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(AppIcons.warning_amber,
-                          size: 16, color: AppColors.error),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(_error!,
-                            style:
-                                TextStyle(color: AppColors.error, fontSize: 12)),
-                      ),
-                    ],
-                  ),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Партнёр не создан',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
                 ),
               ],
             ],
+          ),
           ),
         ),
       ),
@@ -3381,6 +3492,7 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
           label: const Text('Создать'),
         ),
       ],
+    ),
     );
   }
 }
@@ -3399,6 +3511,7 @@ class _EditCounterpartyDialog extends StatefulWidget {
 }
 
 class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
+  final _formKey = GlobalKey<FormState>();
   late final TextEditingController _name;
   late final TextEditingController _city;
   late final TextEditingController _phone;
@@ -3407,7 +3520,11 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
   String? _homeBranchId;
   bool _attachToBranch = false;
   bool _saving = false;
-  String? _error;
+  Object? _error;
+
+  /// E.164 из PhoneField. Пока поле не трогали — телефон не отправляем.
+  String? _phoneE164;
+  bool _phoneTouched = false;
 
   // F5: редактируемые строки лимита экспозиции (валюта + сумма).
   late final List<_ExposureRow> _limitRows;
@@ -3432,7 +3549,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
     _limitRows = c.exposureLimit.entries
         .map((e) => _ExposureRow(
               e.key,
-              TextEditingController(text: _formatAmount(e.value)),
+              MoneyEditingController(value: Decimal.parse(e.value.toString())),
             ))
         .toList();
     final user = context.read<AuthBloc>().state.user;
@@ -3446,17 +3563,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
   }
 
   String _formatFee(double v) =>
-      v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toString();
-
-  /// Сумма без хвостовых нулей: 5000000.0 → «5000000», 1500.5 → «1500.5».
-  String _formatAmount(double v) {
-    if (v == v.roundToDouble()) return v.toStringAsFixed(0);
-    var s = v.toStringAsFixed(4);
-    if (s.contains('.')) {
-      s = s.replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '');
-    }
-    return s;
-  }
+      MoneyFormat.forInput(Decimal.parse(v.toString()));
 
   /// Сравнивает две карты лимитов с допуском на округление.
   bool _sameLimits(Map<String, double> a, Map<String, double> b) {
@@ -3476,7 +3583,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
       orElse: () => CurrencyUtils.supported.first,
     );
     setState(() {
-      _limitRows.add(_ExposureRow(next, TextEditingController()));
+      _limitRows.add(_ExposureRow(next, MoneyEditingController()));
     });
   }
 
@@ -3548,23 +3655,22 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
   }
 
   Future<void> _submit() async {
+    if (_saving) return;
+    if (!validateAppForm(_formKey)) return;
     final c = widget.counterparty;
     final name = _name.text.trim();
-    if (name.isEmpty || name.length < 2) {
-      setState(() => _error = 'Имя должно быть длиннее 1 символа');
-      return;
-    }
-    double? fee;
-    final feeText = _feePercent.text.replaceAll(',', '.').trim();
+    final feeText = _feePercent.text.trim();
     final feeWasNonEmpty = feeText.isNotEmpty;
-    if (feeWasNonEmpty) {
-      fee = double.tryParse(feeText);
-      if (fee == null || fee < 0) {
-        setState(() => _error = 'Комиссия должна быть числом ≥ 0');
-        return;
-      }
-      if (fee > 50) {
-        setState(() => _error = 'Слишком большая комиссия: $fee%.');
+    final fee = feeWasNonEmpty ? _parseFeePercent(feeText) : null;
+    // F5: одна валюта — один лимит.
+    final seen = <String>{};
+    for (final row in _limitRows) {
+      final cur = row.currency.toUpperCase();
+      if (!seen.add(cur)) {
+        setState(() => _error = HumanError(
+              message: 'Лимит по $cur указан дважды — оставьте одну строку.',
+              kind: HumanErrorKind.validation,
+            ));
         return;
       }
     }
@@ -3579,9 +3685,10 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
     final params = <String, dynamic>{'p_counterparty_id': c.id};
     if (name != c.name) params['p_name'] = name;
     if (_city.text != (c.city ?? '')) params['p_city'] = _city.text.trim();
-    final newPhone = _phone.text.replaceAll(' ', '').trim();
-    final oldPhone = c.phone ?? '';
-    if (newPhone != oldPhone) params['p_phone'] = newPhone;
+    if (_phoneTouched) {
+      final newPhone = _phoneE164 ?? '';
+      if (newPhone != (c.phone ?? '')) params['p_phone'] = newPhone;
+    }
     if (_notes.text != (c.notes ?? '')) params['p_notes'] = _notes.text.trim();
     if (_canEditPrivileged) {
       if (feeWasNonEmpty && fee != c.feePercentage) {
@@ -3599,8 +3706,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
       final newLimits = <String, double>{};
       for (final row in _limitRows) {
         final cur = row.currency.toUpperCase();
-        final v =
-            double.tryParse(row.controller.text.replaceAll(',', '.').trim());
+        final v = row.controller.doubleValue;
         if (v != null && v > 0) newLimits[cur] = v;
       }
       if (!_sameLimits(newLimits, c.exposureLimit)) {
@@ -3611,7 +3717,10 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
     if (params.length == 1) {
       setState(() {
         _saving = false;
-        _error = 'Нет изменений';
+        _error = const HumanError(
+          message: 'Нет изменений — сохранять нечего.',
+          kind: HumanErrorKind.validation,
+        );
       });
       return;
     }
@@ -3624,30 +3733,18 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _error = _humanizeUpdateError(e);
+        _error = _partnerSaveError(e);
       });
     }
-  }
-
-  String _humanizeUpdateError(Object e) {
-    final s = e.toString();
-    if (s.contains('Профиль пользователя') ||
-        s.contains('Только Creator') ||
-        s.contains('чужому филиалу')) {
-      // Бизнес-исключения из RPC — показываем как есть, они уже на
-      // русском.
-      return s.replaceAll(RegExp(r'^[^:]*:\s*'), '');
-    }
-    if (s.contains('PGRST') || s.contains('42883')) {
-      return 'RPC update_counterparty не найдена. Примените миграцию 035.';
-    }
-    return 'Не удалось сохранить: $s';
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           const Icon(AppIcons.tune, size: 22),
@@ -3663,13 +3760,17 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
+              TextFormField(
                 controller: _name,
                 textCapitalization: TextCapitalization.words,
+                autovalidateMode: AutovalidateMode.onUserInteraction,
+                validator: _validatePartnerName,
                 decoration: const InputDecoration(
                   labelText: 'Имя партнёра *',
                   border: OutlineInputBorder(),
@@ -3687,7 +3788,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                       .where((c) => c.toLowerCase().contains(q))
                       .take(10);
                 },
-                onSelected: (v) => _city.text = v,
+                onSelected: (v) => setState(() => _city.text = v),
                 fieldViewBuilder:
                     (ctx, textCtrl, focusNode, onFieldSubmitted) {
                   if (textCtrl.text != _city.text) {
@@ -3702,7 +3803,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                       border: OutlineInputBorder(),
                       prefixIcon: Icon(AppIcons.business, size: 20),
                     ),
-                    onChanged: (v) => _city.text = v,
+                    onChanged: (v) => setState(() => _city.text = v),
                   );
                 },
                 optionsViewBuilder: (ctx, onSelected, options) {
@@ -3743,19 +3844,13 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                 },
               ),
               const SizedBox(height: AppSpacing.sm),
-              TextField(
+              PhoneField(
                 controller: _phone,
-                keyboardType: TextInputType.phone,
-                inputFormatters: [
-                  PhoneInputFormatter(),
-                  LengthLimitingTextInputFormatter(
-                      kPhoneMaxFormattedLength),
-                ],
-                decoration: const InputDecoration(
-                  labelText: 'Телефон',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.phone, size: 20),
-                ),
+                defaultCountry: _phoneCountryForCity(_city.text),
+                onChanged: (e164) {
+                  _phoneTouched = true;
+                  _phoneE164 = e164;
+                },
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
@@ -3810,21 +3905,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                     ),
                 ],
                 const SizedBox(height: AppSpacing.sm),
-                TextField(
-                  controller: _feePercent,
-                  keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true),
-                  inputFormatters: [
-                    DecimalInputFormatter(),
-                    FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-                  ],
-                  decoration: const InputDecoration(
-                    labelText: 'Комиссия партнёра %',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(AppIcons.percent, size: 20),
-                    suffixText: '%',
-                  ),
-                ),
+                _feePercentField(_feePercent),
                 // ── F5: лимит экспозиции (потолок |сальдо|) ──
                 const SizedBox(height: AppSpacing.md),
                 Row(
@@ -3888,22 +3969,13 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                         ),
                         const SizedBox(width: AppSpacing.sm),
                         Expanded(
-                          child: TextField(
+                          child: MoneyField(
+                            key: ObjectKey(row),
                             controller: row.controller,
-                            keyboardType:
-                                const TextInputType.numberWithOptions(
-                                    decimal: true),
-                            inputFormatters: [
-                              DecimalInputFormatter(),
-                              FilteringTextInputFormatter.allow(
-                                  RegExp(r'[0-9.,]')),
-                            ],
-                            decoration: InputDecoration(
-                              labelText: 'Макс. долг',
-                              border: const OutlineInputBorder(),
-                              isDense: true,
-                              suffixText: row.currency,
-                            ),
+                            currency: row.currency,
+                            label: 'Макс. долг',
+                            isRequired: false,
+                            fontSize: 14,
                           ),
                         ),
                         IconButton(
@@ -3940,28 +4012,15 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                 ),
               if (_error != null) ...[
                 const SizedBox(height: AppSpacing.sm),
-                Container(
-                  padding: const EdgeInsets.all(AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius:
-                        BorderRadius.circular(AppSpacing.radiusSm),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(AppIcons.warning_amber,
-                          size: 16, color: AppColors.error),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(_error!,
-                            style: TextStyle(
-                                color: AppColors.error, fontSize: 12)),
-                      ),
-                    ],
-                  ),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Изменения не сохранены',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
                 ),
               ],
             ],
+          ),
           ),
         ),
       ),
@@ -3982,6 +4041,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
           label: const Text('Сохранить'),
         ),
       ],
+    ),
     );
   }
 }
@@ -3991,7 +4051,7 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
 class _ExposureRow {
   _ExposureRow(this.currency, this.controller);
   String currency;
-  final TextEditingController controller;
+  final MoneyEditingController controller;
 }
 
 class _BranchOption {
@@ -4046,16 +4106,24 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
   String _currency = 'UZS';
   String? _cashAccountId;
   String _payoutMethod = _payoutSentinelNone;
-  final _amount = TextEditingController();
+  final _formKey = GlobalKey<FormState>();
+  final _amount = MoneyEditingController();
   final _desc = TextEditingController();
   bool _saving = false;
-  String? _error;
+  Object? _error;
 
-  // Cross-currency settlement (миграция 040).
+  // Cross-currency settlement: долг закрывается в другой валюте, чем
+  // платим наличными.
   bool _crossSettle = false;
   String _closeCurrency = 'USD';
-  final _closeAmount = TextEditingController();
+  final _closeAmount = MoneyEditingController();
+
+  /// Текст RateField: котировка «1 сильная = X слабой» пары
+  /// closeCurrency/cash-валюта (нотация CurrencyTier).
   final _expectedRate = TextEditingController();
+
+  /// Рыночный курс из справочника для пары closeCurrency → cash-валюта.
+  Rate? _marketRate;
   // F8: курс подставлен из exchange_rates автоматически. Сбрасывается,
   // как только оператор правит поле вручную — тогда мы его не перетираем.
   bool _expectedRateAutofilled = false;
@@ -4063,7 +4131,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
 
   List<AccountOption> _accounts = const [];
   bool _loadingAccounts = true;
-  String? _accountsError;
+  Object? _accountsError;
 
   @override
   void initState() {
@@ -4079,8 +4147,9 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
       _currency = widget.presetCurrency!.toUpperCase();
     }
     if (widget.presetAmount != null && widget.presetAmount! > 0) {
-      _amount.text = widget.presetAmount!.toStringAsFixed(
-          widget.presetAmount! == widget.presetAmount!.roundToDouble() ? 0 : 2);
+      // Сумма из сальдо — с точностью валюты (UZS/KZT/KGS без копеек).
+      _amount.decimal = Decimal.parse(widget.presetAmount!.toString())
+          .round(scale: CurrencyCatalog.minorUnits(_currency));
     }
     _loadAccounts();
   }
@@ -4094,10 +4163,22 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
     super.dispose();
   }
 
-  double get _closeAmountValue =>
-      double.tryParse(_closeAmount.text.replaceAll(',', '.')) ?? 0;
-  double get _expectedRateValue =>
-      double.tryParse(_expectedRate.text.replaceAll(',', '.')) ?? 0;
+  double get _closeAmountValue => _closeAmount.doubleValue ?? 0;
+
+  /// Ожидаемый курс как множитель «1 closeCurrency = X cash-валюты» —
+  /// в этой нотации его ждёт RPC (`p_expected_rate`). 0 — не задан.
+  double get _expectedRateValue {
+    final from = _closeCurrency.toUpperCase();
+    final to = _currency.toUpperCase();
+    if (from == to) return 0;
+    final r = Rate.tryParseQuoted(_expectedRate.text, from: from, to: to);
+    if (r == null) return 0;
+    try {
+      return r.multiplier(from, to).toDouble();
+    } on ArgumentError {
+      return 0;
+    }
+  }
 
   /// Settlement profit live-preview (только для cross-currency settle).
   /// Знак рассчитывается по направлению:
@@ -4161,7 +4242,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
     } catch (e) {
       _deferSetState(() {
         _loadingAccounts = false;
-        _accountsError = e.toString();
+        _accountsError = e;
       });
     }
   }
@@ -4188,12 +4269,32 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
     setState(() => _loadingRate = true);
     final rate = await _fetchMarketRate(from, to);
     if (!mounted) return;
+    // Пока ждали ответ, оператор мог сменить валюты — курс уже не тот.
+    if (from != _closeCurrency.toUpperCase() || to != _currency.toUpperCase()) {
+      setState(() => _loadingRate = false);
+      return;
+    }
+    Rate? market;
+    if (rate != null && rate > 0) {
+      try {
+        market = Rate.fromMultiplierDouble(from: from, to: to, multiplier: rate);
+      } on ArgumentError {
+        market = null;
+      }
+    }
     setState(() {
       _loadingRate = false;
-      if (rate != null && rate > 0) {
-        _expectedRate.text = _formatRate(rate);
-        _expectedRateAutofilled = true;
+      _marketRate = market;
+    });
+    // Подставляем после кадра: RateField при смене пары сам очищает поле
+    // в post-frame — иначе он сотрёт подставленный курс.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || market == null) return;
+      if (_expectedRate.text.trim().isNotEmpty && !_expectedRateAutofilled) {
+        return;
       }
+      _expectedRate.text = market.inputText;
+      setState(() => _expectedRateAutofilled = true);
     });
   }
 
@@ -4229,15 +4330,6 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
     return null;
   }
 
-  /// До 8 знаков, без хвостовых нулей.
-  String _formatRate(double r) {
-    var s = r.toStringAsFixed(8);
-    if (s.contains('.')) {
-      s = s.replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '');
-    }
-    return s;
-  }
-
   static const _payoutMethods = [
     ('cash', 'Наличные', AppIcons.payments),
     ('card', 'Карта', AppIcons.credit_card),
@@ -4258,8 +4350,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
       .where((a) => a.currency.toUpperCase() == _currency.toUpperCase())
       .toList();
 
-  double get _amountValue =>
-      double.tryParse(_amount.text.replaceAll(',', '.')) ?? 0;
+  double get _amountValue => _amount.doubleValue ?? 0;
 
   /// Сдвиг saldo при этой операции. + = он становится должен нам больше,
   /// − = мы становимся должны больше. Зеркальная логика RPC:
@@ -4289,27 +4380,27 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
   double get _futureSaldo => _currentSaldo + _saldoDelta;
 
   Future<void> _submit() async {
+    if (_saving) return;
+    if (!validateAppForm(_formKey)) return;
     final amount = _amountValue;
-    if (amount <= 0) {
-      setState(() => _error = 'Введите сумму больше 0');
-      return;
-    }
     if (_isSettle) {
-      if (_cashAccountId == null) {
-        setState(() => _error = 'Выберите наш кеш-счёт для расчёта');
-        return;
-      }
       final acc = _accounts.firstWhere(
         (a) => a.id == _cashAccountId,
         orElse: () => AccountOption.empty(),
       );
       if (acc.id.isEmpty) {
-        setState(() => _error = 'Счёт не найден; обновите страницу');
+        setState(() => _error = const HumanError(
+              message: 'Выберите наш кеш-счёт для расчёта.',
+              kind: HumanErrorKind.validation,
+            ));
         return;
       }
       if (acc.currency.toUpperCase() != _currency.toUpperCase()) {
-        setState(() => _error =
-            'Валюта операции ($_currency) не совпадает с валютой счёта (${acc.currency})');
+        setState(() => _error = HumanError(
+              message: 'Валюта операции ($_currency) не совпадает с валютой '
+                  'счёта (${acc.currency}).',
+              kind: HumanErrorKind.validation,
+            ));
         return;
       }
     }
@@ -4328,7 +4419,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
           'p_cash_account_id': _cashAccountId,
         if (_payoutMethod != _payoutSentinelNone && _isPayout)
           'p_payout_method': _payoutMethod,
-        // Cross-currency settlement (миграция 040).
+        // Cross-currency settlement.
         if (_isSettle && _crossSettle && _closeAmountValue > 0) ...{
           'p_close_amount': _closeAmountValue,
           'p_close_currency': _closeCurrency,
@@ -4338,35 +4429,41 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _saving = false;
-        _error = _humanizeRecordError(e);
+        _error = _recordError(e);
       });
     }
   }
 
-  String _humanizeRecordError(Object e) {
+  /// Бизнес-ошибки RPC — понятным текстом; остальное переводит
+  /// FormErrorBanner (без имён функций и миграций).
+  Object _recordError(Object e) {
     final s = e.toString();
     if (s.contains('архивирован') || s.contains('деактивирован')) {
-      return 'Партнёр в архиве — восстановите его перед операцией.';
+      return HumanError(
+        message: 'Партнёр в архиве — восстановите его перед операцией.',
+        kind: HumanErrorKind.validation,
+        details: s,
+      );
     }
-    if (s.contains('Insufficient') || s.contains('Недостаточно')) {
-      return s.replaceAll(RegExp(r'^[^:]*:\s*'), '');
-    }
-    if (s.contains('PGRST') || s.contains('42883')) {
-      return 'RPC record_counterparty_op не найдена. Примените миграции 029/033.';
-    }
-    return s;
+    return e;
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final filtered = _filteredAccounts;
-    final safeAccountId =
-        filtered.any((a) => a.id == _cashAccountId) ? _cashAccountId : null;
+    final selectedAccount = filtered
+        .where((a) => a.id == _cashAccountId)
+        .cast<AccountOption?>()
+        .firstWhere((_) => true, orElse: () => null);
 
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           Container(
@@ -4403,7 +4500,9 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
       content: SizedBox(
         width: 500,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -4414,12 +4513,12 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                   ButtonSegment(
                     value: _OpCategory.payout,
                     label: Text('Выплата клиенту'),
-                    icon: Icon(Icons.payments_outlined, size: 16),
+                    icon: Icon(AppIcons.payments, size: 16),
                   ),
                   ButtonSegment(
                     value: _OpCategory.settlement,
                     label: Text('Расчёт между нами'),
-                    icon: Icon(Icons.swap_horiz, size: 16),
+                    icon: Icon(AppIcons.swap_horiz, size: 16),
                   ),
                 ],
                 selected: {_category},
@@ -4454,21 +4553,12 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                 children: [
                   Expanded(
                     flex: 3,
-                    child: TextField(
+                    child: MoneyField(
                       controller: _amount,
-                      keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true),
-                      inputFormatters: [
-                        DecimalInputFormatter(),
-                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-                      ],
+                      currency: _currency,
+                      label: 'Сумма *',
+                      autofocus: widget.presetAmount == null,
                       onChanged: (_) => setState(() {}),
-                      decoration: InputDecoration(
-                        labelText: 'Сумма',
-                        border: const OutlineInputBorder(),
-                        prefixIcon: const Icon(AppIcons.payments, size: 20),
-                        suffixText: _currency,
-                      ),
                     ),
                   ),
                   const SizedBox(width: AppSpacing.sm),
@@ -4496,7 +4586,10 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                               ))
                           .toList(),
                       onChanged: (v) {
-                        setState(() => _currency = v ?? _currency);
+                        setState(() {
+                          _currency = v ?? _currency;
+                          _marketRate = null;
+                        });
                         // Меняется валюта cash → пересчитать авто-курс.
                         _autoFillExpectedRate();
                       },
@@ -4521,9 +4614,16 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                 if (_loadingAccounts)
                   const LinearProgressIndicator(minHeight: 2)
                 else if (_accountsError != null)
-                  Text(
-                    'Не удалось загрузить счета: $_accountsError',
-                    style: TextStyle(color: AppColors.error, fontSize: 12),
+                  FormErrorBanner(
+                    error: _accountsError,
+                    title: 'Не удалось загрузить счета',
+                    onRetry: () {
+                      setState(() {
+                        _accountsError = null;
+                        _loadingAccounts = true;
+                      });
+                      _loadAccounts();
+                    },
                   )
                 else if (filtered.isEmpty)
                   Container(
@@ -4543,25 +4643,23 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                     ),
                   )
                 else
-                  DropdownButtonFormField<String>(
-                    initialValue: safeAccountId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Наш кеш-счёт',
-                      border: OutlineInputBorder(),
-                      prefixIcon: Icon(AppIcons.account_balance, size: 20),
-                    ),
-                    items: filtered
-                        .map((a) => DropdownMenuItem(
-                              value: a.id,
-                              child: Text(
-                                a.displayLabel,
-                                style: const TextStyle(fontSize: 13),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ))
-                        .toList(),
-                    onChanged: (v) => setState(() => _cashAccountId = v),
+                  SearchSelect<AccountOption>(
+                    key: ValueKey('settle-account-$_currency'),
+                    label: 'Наш кеш-счёт *',
+                    dialogTitle: 'Счёт для расчёта ($_currency)',
+                    items: filtered,
+                    value: selectedAccount,
+                    itemLabel: (a) => a.name,
+                    itemSubtitle: (a) => [
+                      if (a.branchName.isNotEmpty) a.branchName,
+                      a.currency.toUpperCase(),
+                    ].join(' · '),
+                    itemLeading: (_) =>
+                        const Icon(AppIcons.account_balance, size: 18),
+                    itemKey: (a) => a.id,
+                    recentKey: 'partner.settle_account',
+                    requiredMessage: 'Выберите наш кеш-счёт',
+                    onChanged: (a) => setState(() => _cashAccountId = a?.id),
                   ),
                 const SizedBox(height: AppSpacing.md),
                 // ── Cross-currency settlement toggle ──────────
@@ -4571,6 +4669,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                   closeCurrency: _closeCurrency,
                   closeAmountCtrl: _closeAmount,
                   expectedRateCtrl: _expectedRate,
+                  marketRate: _marketRate,
                   amountValue: _amountValue,
                   closeAmountValue: _closeAmountValue,
                   expectedRateValue: _expectedRateValue,
@@ -4585,13 +4684,17 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
                         _closeAmount.clear();
                         _expectedRate.clear();
                         _expectedRateAutofilled = false;
+                        _marketRate = null;
                       }
                     });
                     // При включении — подставить рыночный курс.
                     if (v) _autoFillExpectedRate();
                   },
                   onCloseCurrencyChanged: (v) {
-                    setState(() => _closeCurrency = v);
+                    setState(() {
+                      _closeCurrency = v;
+                      _marketRate = null;
+                    });
                     // Сменили валюту долга → пересчитать авто-курс.
                     _autoFillExpectedRate();
                   },
@@ -4693,27 +4796,15 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
 
               if (_error != null) ...[
                 const SizedBox(height: AppSpacing.sm),
-                Container(
-                  padding: const EdgeInsets.all(AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(AppSpacing.radiusSm),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(AppIcons.warning_amber,
-                          size: 16, color: AppColors.error),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(_error!,
-                            style:
-                                TextStyle(color: AppColors.error, fontSize: 12)),
-                      ),
-                    ],
-                  ),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Операция не записана',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
                 ),
               ],
             ],
+          ),
           ),
         ),
       ),
@@ -4734,6 +4825,7 @@ class _RecordOpDialogState extends State<_RecordOpDialog> {
           label: const Text('Записать'),
         ),
       ],
+    ),
     );
   }
 }
@@ -4764,12 +4856,12 @@ class _DirectionChips extends StatelessWidget {
         ButtonSegment(
           value: true,
           label: Text(labelTrue, style: const TextStyle(fontSize: 12)),
-          icon: const Icon(Icons.arrow_downward, size: 14),
+          icon: const Icon(AppIcons.arrow_downward, size: 14),
         ),
         ButtonSegment(
           value: false,
           label: Text(labelFalse, style: const TextStyle(fontSize: 12)),
-          icon: const Icon(Icons.arrow_upward, size: 14),
+          icon: const Icon(AppIcons.arrow_upward, size: 14),
         ),
       ],
       selected: {value},
@@ -4954,13 +5046,13 @@ class _SaldoPreviewLine extends StatelessWidget {
       child: Row(
         children: [
           Icon(
-            improving ? Icons.trending_down : Icons.trending_up,
+            improving ? AppIcons.arrow_downward : AppIcons.trending_up,
             size: 14,
             color: improving ? Colors.green.shade700 : Colors.orange.shade700,
           ),
           const SizedBox(width: 6),
           Text(
-            'Saldo:',
+            'Сальдо:',
             style: TextStyle(
               fontSize: 11,
               fontWeight: FontWeight.w600,
@@ -5009,6 +5101,7 @@ class _CrossSettleBlock extends StatelessWidget {
     required this.closeCurrency,
     required this.closeAmountCtrl,
     required this.expectedRateCtrl,
+    this.marketRate,
     required this.amountValue,
     required this.closeAmountValue,
     required this.expectedRateValue,
@@ -5025,8 +5118,13 @@ class _CrossSettleBlock extends StatelessWidget {
   final bool enabled;
   final String cashCurrency;
   final String closeCurrency;
-  final TextEditingController closeAmountCtrl;
+  final MoneyEditingController closeAmountCtrl;
+
+  /// Текст RateField (котировка «1 сильная = X слабой»).
   final TextEditingController expectedRateCtrl;
+
+  /// Курс из справочника — для подсказки и отклонения в RateField.
+  final Rate? marketRate;
   final double amountValue;
   final double closeAmountValue;
   final double expectedRateValue;
@@ -5075,7 +5173,7 @@ class _CrossSettleBlock extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      'Cross-currency расчёт',
+                      'Расчёт в другой валюте',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
@@ -5084,8 +5182,8 @@ class _CrossSettleBlock extends StatelessWidget {
                     ),
                     Text(
                       enabled
-                          ? 'Закрываем долг в другой валюте, чем платим cash'
-                          : 'Включи если saldo в USD, а cash в UZS (или наоборот)',
+                          ? 'Закрываем долг в другой валюте, чем платим наличными'
+                          : 'Включите, если сальдо в USD, а наличные в UZS (или наоборот)',
                       style: TextStyle(
                         fontSize: 10.5,
                         color: scheme.onSurfaceVariant,
@@ -5136,63 +5234,38 @@ class _CrossSettleBlock extends StatelessWidget {
                 const SizedBox(width: AppSpacing.sm),
                 Expanded(
                   flex: 3,
-                  child: TextField(
+                  child: MoneyField(
                     controller: closeAmountCtrl,
-                    keyboardType:
-                        const TextInputType.numberWithOptions(decimal: true),
-                    inputFormatters: [
-                      DecimalInputFormatter(),
-                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-                    ],
+                    currency: closeCurrency,
+                    label: 'Закрываем из долга *',
+                    helperText: 'Сумма в $closeCurrency',
+                    fontSize: 14,
                     onChanged: (_) => onCloseAmountChanged(),
-                    decoration: InputDecoration(
-                      labelText: 'Закрываем из долга',
-                      helperText: 'Sumма в $closeCurrency',
-                      border: const OutlineInputBorder(),
-                      isDense: true,
-                    ),
                   ),
                 ),
               ],
             ),
             const SizedBox(height: AppSpacing.sm),
-            // Ожидаемый курс (F8: авто-подстановка из exchange_rates).
-            TextField(
+            // Ожидаемый курс (F8: авто-подстановка из справочника курсов).
+            // RateField всегда показывает «1 сильная = X слабой»; в RPC
+            // уходит множитель «1 closeCurrency = X cash».
+            RateField(
+              from: closeCurrency,
+              to: cashCurrency,
               controller: expectedRateCtrl,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              inputFormatters: [
-                DecimalInputFormatter(),
-                FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-              ],
+              reference: marketRate,
+              isRequired: false,
+              requireConfirmation: false,
+              label: rateAutofilled
+                  ? 'Ожидаемый курс (из справочника)'
+                  : 'Ожидаемый курс (для расчёта прибыли)',
               onChanged: (_) => onExpectedRateChanged(),
-              decoration: InputDecoration(
-                labelText: rateAutofilled
-                    ? 'Ожидаемый курс (авто из exchange_rates)'
-                    : 'Ожидаемый курс (для расчёта прибыли)',
-                helperText:
-                    '1 $closeCurrency = X $cashCurrency. Если NULL — профит не считается.',
-                border: const OutlineInputBorder(),
-                isDense: true,
-                suffixIcon: loadingRate
-                    ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      )
-                    : (rateAutofilled
-                        ? Tooltip(
-                            message: 'Курс подставлен автоматически. '
-                                'Можно изменить вручную.',
-                            child: Icon(AppIcons.bolt,
-                                size: 18, color: scheme.primary),
-                          )
-                        : null),
-              ),
             ),
+            if (loadingRate)
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
             // Live preview.
             if (amountValue > 0 && closeAmountValue > 0) ...[
               const SizedBox(height: AppSpacing.sm),
@@ -5213,10 +5286,10 @@ class _CrossSettleBlock extends StatelessWidget {
                   children: [
                     Icon(
                       settlementProfit > 0
-                          ? Icons.trending_up
+                          ? AppIcons.trending_up
                           : (settlementProfit < 0
-                              ? Icons.trending_down
-                              : Icons.trending_flat),
+                              ? AppIcons.arrow_downward
+                              : AppIcons.remove),
                       size: 16,
                       color: settlementProfit > 0
                           ? Colors.green.shade700
@@ -5231,15 +5304,16 @@ class _CrossSettleBlock extends StatelessWidget {
                           final actualRate =
                               amountValue / closeAmountValue;
                           if (expectedRateValue <= 0) {
-                            return 'Фактический курс: ${actualRate.toStringAsFixed(2)} '
-                                '(нет ожидаемого → профит не считается)';
+                            return 'Фактический курс: 1 $closeCurrency = '
+                                '${MoneyFormat.rate(Decimal.parse(actualRate.toStringAsFixed(8)))} '
+                                '$cashCurrency (ожидаемый не указан → прибыль не считается)';
                           }
                           if (settlementProfit.abs() < 0.005) {
                             return 'Курс совпал — без spread';
                           }
                           return settlementProfit > 0
-                              ? 'Прибыль расчёта: +${settlementProfit.formatCurrency()} $cashCurrency'
-                              : 'Убыток расчёта: ${settlementProfit.formatCurrency()} $cashCurrency';
+                              ? 'Прибыль расчёта: ${MoneyFormat.formatDouble(settlementProfit, cashCurrency, signed: true)}'
+                              : 'Убыток расчёта: ${MoneyFormat.formatDouble(settlementProfit, cashCurrency, signed: true)}';
                         }(),
                         style: TextStyle(
                           fontSize: 12,

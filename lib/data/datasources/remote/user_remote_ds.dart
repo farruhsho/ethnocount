@@ -159,13 +159,59 @@ class UserRemoteDataSource {
     });
   }
 
+  /// Активирует / блокирует сотрудника через Edge Function
+  /// `admin-set-user-active`: она вызывает RPC `admin_set_user_active`
+  /// (права, защита creator'ов, аудит) и приводит бан auth-аккаунта в
+  /// соответствие (`active` → бан снят, `!active` → бан). Бан ставит
+  /// `admin-delete-user`, когда «удаляемый» сотрудник с историей только
+  /// деактивируется; голый RPC его не снимал, и активированный сотрудник
+  /// всё равно не мог войти.
+  ///
+  /// Если функция ещё не развёрнута (404 от шлюза Supabase — сама функция
+  /// 404 не отвечает), работает прежний путь: только RPC, бан не меняется.
+  /// Ошибки бросаются как [AdminOperationException] с текстом сервера.
   Future<void> setUserActive(String userId, bool active,
       {String? reason}) async {
-    await _client.rpc('admin_set_user_active', params: {
-      'p_user_id': userId,
-      'p_active': active,
-      'p_reason': reason,
-    });
+    try {
+      final res = await _client.functions.invoke(
+        'admin-set-user-active',
+        body: {
+          'userId': userId,
+          'active': active,
+          if (reason != null && reason.trim().isNotEmpty) 'reason': reason,
+        },
+      );
+      final data = res.data;
+      if (data is Map && data['success'] == true) return;
+      throw AdminOperationException(_functionError(
+        data,
+        fallback: 'Не удалось изменить статус сотрудника',
+      ));
+    } on FunctionException catch (e) {
+      if (e.status == 404) {
+        await _client.rpc('admin_set_user_active', params: {
+          'p_user_id': userId,
+          'p_active': active,
+          'p_reason': reason,
+        });
+        return;
+      }
+      throw AdminOperationException(_functionError(
+        e.details,
+        fallback: e.reasonPhrase ?? 'Ошибка функции (HTTP ${e.status})',
+      ));
+    }
+  }
+
+  /// Текст ошибки из ответа Edge Function: `{error: '…'}`, строка или
+  /// [fallback].
+  static String _functionError(Object? body, {required String fallback}) {
+    if (body is Map && body['error'] != null) {
+      final msg = body['error'].toString().trim();
+      if (msg.isNotEmpty) return msg;
+    }
+    if (body is String && body.trim().isNotEmpty) return body.trim();
+    return fallback;
   }
 
   Future<void> updateUserProfile(String userId,
@@ -331,4 +377,16 @@ class UserRemoteDataSource {
       createdAt: DateTime.tryParse(data['created_at'] ?? '') ?? DateTime.now(),
     );
   }
+}
+
+/// Ошибка админ-операции (Edge Function) с текстом для пользователя:
+/// `toString()` возвращает сам текст, поэтому его можно показать как есть
+/// (`updateUser` отдаёт `e.toString()` в UI).
+class AdminOperationException implements Exception {
+  const AdminOperationException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }

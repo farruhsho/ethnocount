@@ -3,6 +3,8 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:ethnocount/core/constants/app_spacing.dart';
 import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/domain/services/server_export_service.dart';
+import 'package:ethnocount/presentation/common/forms/date_range_field.dart';
+import 'package:ethnocount/presentation/common/forms/form_error.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
@@ -17,7 +19,9 @@ class _ReportsPageState extends State<ReportsPage> {
   final _exportService = sl<ServerExportService>();
   bool _isExporting = false;
   String? _selectedBranch;
-  DateTimeRange? _dateRange;
+  /// Период отчёта (дни включительно). Экспорт-датасорсы сами берут
+  /// `created_at < endDate + 1 день`, поэтому передаём последний день.
+  DateRange? _dateRange;
 
   @override
   Widget build(BuildContext context) {
@@ -61,29 +65,16 @@ class _ReportsPageState extends State<ReportsPage> {
                   ),
                 ),
                 SizedBox(
-                  width: 250,
-                  child: InkWell(
-                    onTap: _pickDateRange,
-                    child: InputDecorator(
-                      decoration: const InputDecoration(
-                        labelText: 'Период',
-                        border: OutlineInputBorder(),
-                        suffixIcon: Icon(AppIcons.date_range),
-                      ),
-                      child: Text(
-                        _dateRange != null
-                            ? '${_fmt(_dateRange!.start)} — ${_fmt(_dateRange!.end)}'
-                            : 'Все время',
-                      ),
-                    ),
+                  width: 320,
+                  child: DateRangeField(
+                    label: 'Период (пусто — всё время)',
+                    value: _dateRange,
+                    firstDate: DateTime(2020),
+                    lastDate: DateTime.now(),
+                    enabled: !_isExporting,
+                    onChanged: (r) => setState(() => _dateRange = r),
                   ),
                 ),
-                if (_dateRange != null)
-                  IconButton(
-                    icon: const Icon(AppIcons.clear),
-                    tooltip: 'Сбросить период',
-                    onPressed: () => setState(() => _dateRange = null),
-                  ),
               ],
             ),
             const SizedBox(height: AppSpacing.xl),
@@ -178,7 +169,7 @@ class _ReportsPageState extends State<ReportsPage> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Ошибка экспорта: $e'),
+            content: Text('Отчёт не сформирован. ${humanizeError(e)}'),
             backgroundColor: Theme.of(context).colorScheme.error,
           ),
         );
@@ -186,16 +177,6 @@ class _ReportsPageState extends State<ReportsPage> {
     } finally {
       if (mounted) setState(() => _isExporting = false);
     }
-  }
-
-  Future<void> _pickDateRange() async {
-    final picked = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now(),
-      initialDateRange: _dateRange,
-    );
-    if (picked != null) setState(() => _dateRange = picked);
   }
 
   String _fmt(DateTime d) =>

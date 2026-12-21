@@ -5,7 +5,6 @@ import 'package:ethnocount/core/constants/app_colors.dart';
 import 'package:ethnocount/core/constants/app_spacing.dart';
 import 'package:ethnocount/core/extensions/context_x.dart';
 import 'package:ethnocount/core/extensions/date_x.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/domain/entities/branch.dart';
 import 'package:ethnocount/domain/entities/branch_account.dart';
@@ -20,6 +19,9 @@ import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 import 'package:ethnocount/presentation/transfers/bloc/transfer_bloc.dart';
 import 'package:ethnocount/presentation/common/widgets/desktop_data_grid.dart';
 import 'package:ethnocount/presentation/transfers/widgets/edit_transfer_dialog.dart';
+import 'package:ethnocount/presentation/transfers/widgets/transfer_money_actions.dart';
+import 'package:ethnocount/domain/services/transfer_quote.dart';
+import 'package:ethnocount/core/money/money.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_status_chip.dart' show TransferStatusChip;
 import 'package:ethnocount/core/utils/branch_access.dart';
 
@@ -200,20 +202,19 @@ class _AcceptedTransfersPageState extends State<AcceptedTransfersPage> {
                       // «Выдать» доступно как из toDelivery (быстрый путь
                       // для cash без курьера и для card), так и из
                       // withCourier (cash после возврата курьера).
-                      onIssue: (t.isToDelivery || t.isWithCourier)
-                          ? () => context
-                              .read<TransferBloc>()
-                              .add(TransferIssueRequested(t.id))
+                      // Выдача — тот же диалог, что в «Переводах»: выбор
+                      // счёта (касса/карта), сумма (весь остаток или часть),
+                      // сводка и подтверждение. Раньше — полная выдача в
+                      // один клик без выбора счёта и без подтверждения.
+                      onIssue: _canIssue(t)
+                          ? () => TransferMoneyActions.issue(
+                                context,
+                                t,
+                                payoutAccounts: branchAccounts[t.toBranchId],
+                                presetFullRemaining: true,
+                              )
                           : null,
-                      onEdit: () {
-                        showDialog(
-                          context: context,
-                          builder: (ctx) => EditTransferDialog(
-                            transfer: t,
-                            onSaved: () => Navigator.of(ctx).pop(),
-                          ),
-                        );
-                      },
+                      onEdit: () => EditTransferDialog.show(context, t),
                     );
                   },
                   childCount: transfers.length,
@@ -224,6 +225,66 @@ class _AcceptedTransfersPageState extends State<AcceptedTransfersPage> {
       ),
     ),
     );
+  }
+
+  /// Выдать можно принятый (к выдаче / у курьера), не партнёрский
+  /// перевод с остатком к выдаче.
+  static bool _canIssue(Transfer t) =>
+      (t.isToDelivery || t.isWithCourier) &&
+      !t.isPartnerTransfer &&
+      t.remainingToIssue > 0;
+
+  /// Двойной клик по строке: если перевод можно выдать — выбор действия
+  /// («Выдать…» / «Изменить реквизиты»), иначе сразу правка реквизитов.
+  Future<void> _openRowActions(
+    BuildContext context,
+    Transfer t,
+    Map<String, List<BranchAccount>> branchAccounts,
+  ) async {
+    if (!_canIssue(t)) {
+      await EditTransferDialog.show(context, t);
+      return;
+    }
+    final code = TransferMoneyActions.transferCode(t);
+    final remaining = MoneyFormat.formatDouble(
+      t.remainingToIssue,
+      t.toCurrency ?? t.currency,
+      exact: true,
+    );
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text('Перевод $code'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(ctx).pop('issue'),
+            child: ListTile(
+              leading: const Icon(AppIcons.payments),
+              title: const Text('Выдать получателю…'),
+              subtitle: Text('Остаток к выдаче: $remaining'),
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(ctx).pop('edit'),
+            child: const ListTile(
+              leading: Icon(AppIcons.edit),
+              title: Text('Изменить реквизиты'),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted) return;
+    if (action == 'issue') {
+      await TransferMoneyActions.issue(
+        context,
+        t,
+        payoutAccounts: branchAccounts[t.toBranchId],
+        presetFullRemaining: true,
+      );
+    } else if (action == 'edit') {
+      await EditTransferDialog.show(context, t);
+    }
   }
 
   static String _userDisplay(Map<String, String> userNames, String userId) {
@@ -280,14 +341,15 @@ class _AcceptedTransfersPageState extends State<AcceptedTransfersPage> {
         final rows = transfers.map((t) {
           final sentCur = t.currency;
           final recvCur = t.toCurrency ?? t.currency;
+          final q = TransferQuote.ofTransfer(t);
           final sentText = t.isSplitCurrency
               ? t.splitPartsDisplay
-              : '${t.totalDebitAmount.formatCurrencyNoDecimals()} $sentCur';
-          final recvText = '${(t.status.isFinal ? t.convertedAmount : t.receiverGetsConverted).formatCurrencyNoDecimals()} $recvCur';
-          final rateDisplay = sentCur != recvCur ? t.exchangeRate.toString() : '—';
-          final commissionText = t.commission > 0
-              ? '${t.commission.formatCurrencyNoDecimals()} ${t.commissionCurrency}'
-              : '—';
+              : q.totalDebit.format(exact: true);
+          // Принятый перевод: сумма к выплате = converted_amount в валюте
+          // получения (её и выдают).
+          final recvText = MoneyFormat.formatDouble(t.convertedAmount, recvCur, exact: true);
+          final rateDisplay = q.isCrossCurrency && q.rate != null ? q.rate!.label : '—';
+          final commissionText = q.commission.isPositive ? q.commission.format(exact: true) : '—';
           // «Счёт выдачи» — реальная карта/касса, с которой получателя
           // выдали деньги. Берём из transfer_issuances; если выдачи ещё
           // не было — fallback на запланированный toAccountId.
@@ -334,14 +396,7 @@ class _AcceptedTransfersPageState extends State<AcceptedTransfersPage> {
             onRowDoubleTap: (event) {
               final idx = event.rowIdx;
               if (idx >= 0 && idx < transfers.length) {
-                final t = transfers[idx];
-                showDialog(
-                  context: context,
-                  builder: (ctx) => EditTransferDialog(
-                    transfer: t,
-                    onSaved: () => Navigator.of(ctx).pop(),
-                  ),
-                );
+                _openRowActions(context, transfers[idx], branchAccounts);
               }
             },
           ),
@@ -437,6 +492,7 @@ class _AcceptedTransferTile extends StatelessWidget {
     final isDark = context.isDark;
     final t = transfer;
     final recvCur = t.toCurrency ?? t.currency;
+    final q = TransferQuote.ofTransfer(t);
 
     return FutureBuilder<({BranchAccount? fromAcc, BranchAccount? toAcc})>(
       future: _loadAccounts(t),
@@ -508,24 +564,30 @@ class _AcceptedTransferTile extends StatelessWidget {
                   children: [
                     _InfoChip(
                       icon: AppIcons.arrow_upward,
-                      label: 'Списано: ${t.totalDebitAmount.formatCurrencyNoDecimals()} ${t.currency}',
-                      color: const Color(0xFFE53935),
+                      label: 'Списано: ${q.totalDebit.format(exact: true)}',
+                      color: AppColors.error,
                     ),
                     _InfoChip(
                       icon: AppIcons.payments,
-                      label: 'Выдано: ${t.convertedAmount.formatCurrencyNoDecimals()} $recvCur',
+                      label: t.isDelivered
+                          ? 'Выдано: ${MoneyFormat.formatDouble(t.convertedAmount, recvCur, exact: true)}'
+                          : (t.issuedAmount > 0
+                              ? 'Выдано ${MoneyFormat.formatDouble(t.issuedAmount, recvCur, exact: true)} · '
+                                  'остаток ${MoneyFormat.formatDouble(t.remainingToIssue, recvCur, exact: true)}'
+                              : 'К выдаче: ${MoneyFormat.formatDouble(t.convertedAmount, recvCur, exact: true)}'),
                       color: AppColors.primary,
                     ),
-                    _InfoChip(
-                      icon: AppIcons.currency_exchange,
-                      label: '${t.currency} → $recvCur: ${t.exchangeRate}',
-                      color: AppColors.secondary,
-                    ),
-                    if (t.commission > 0)
+                    if (q.isCrossCurrency && q.rate != null)
+                      _InfoChip(
+                        icon: AppIcons.currency_exchange,
+                        label: 'Курс: ${q.rate!.label}',
+                        color: AppColors.secondary,
+                      ),
+                    if (q.commission.isPositive)
                       _InfoChip(
                         icon: AppIcons.percent,
-                        label: 'Комиссия: ${t.commission.formatCurrencyNoDecimals()} ${t.commissionCurrency}',
-                        color: Colors.orange,
+                        label: 'Комиссия: ${q.commission.format(exact: true)}',
+                        color: AppColors.warning,
                       ),
                     _InfoChip(
                       icon: isCash ? AppIcons.payments : AppIcons.credit_card,

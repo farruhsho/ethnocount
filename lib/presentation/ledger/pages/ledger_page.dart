@@ -19,6 +19,7 @@ import 'package:ethnocount/presentation/ledger/bloc/ledger_bloc.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 import 'package:ethnocount/presentation/common/widgets/desktop_data_grid.dart';
 import 'package:ethnocount/presentation/common/widgets/filter_panel.dart';
+import 'package:ethnocount/presentation/common/forms/date_range_field.dart';
 import 'package:ethnocount/presentation/common/widgets/animated_counter.dart';
 import 'package:ethnocount/presentation/common/widgets/shimmer_loading.dart';
 import 'package:ethnocount/presentation/common/widgets/empty_state.dart';
@@ -109,7 +110,9 @@ class _LedgerPageState extends State<LedgerPage> {
     }
   }
   LedgerReferenceType? _referenceFilter;
-  DateTimeRange? _dateRange;
+  /// Период целыми днями (включительно). В запрос уходит как
+  /// `[start 00:00, end+1d 00:00)` — последний день попадает целиком.
+  DateRange? _dateRange;
   TrinaGridStateManager? _gridStateManager;
 
   void _loadLedger() {
@@ -246,6 +249,7 @@ class _LedgerPageState extends State<LedgerPage> {
                 _referenceFilter = null;
                 _dateRange = null;
               });
+              _loadLedger();
             },
             children: [
               if (showBranchSelector)
@@ -289,13 +293,16 @@ class _LedgerPageState extends State<LedgerPage> {
                 width: 160,
                 onChanged: (val) => setState(() => _referenceFilter = val),
               ),
-              DateRangeFilter(
-                startDate: _dateRange?.start,
-                endDate: _dateRange?.end,
-                onChanged: (range) {
-                  setState(() => _dateRange = range);
-                  _loadLedger();
-                },
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: DateRangeField(
+                  value: _dateRange,
+                  lastDate: DateTime.now(),
+                  onChanged: (range) {
+                    setState(() => _dateRange = range);
+                    _loadLedger();
+                  },
+                ),
               ),
             ],
           ),

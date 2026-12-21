@@ -41,7 +41,8 @@ class _LoginPageState extends State<LoginPage> {
         _rememberMe = creds.rememberMe;
         if (creds.email != null) {
           _emailCtrl.text = creds.email!;
-          _passwordCtrl.text = creds.password ?? '';
+          // SEC-2: пароль больше не хранится — поле остаётся пустым,
+          // пользователь вводит его заново (сессия держится на токенах).
         }
       });
     } catch (_) {/* keychain недоступен — продолжаем без автозаполнения */}
@@ -1061,24 +1062,8 @@ class _PrimaryGradientButton extends StatelessWidget {
         color: Colors.transparent,
         child: Ink(
           decoration: BoxDecoration(
-            gradient: enabled
-                ? const LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [AppColors.primary, Color(0xFF00A3FF)],
-                  )
-                : null,
-            color: enabled ? null : AppColors.darkCardHover,
-            borderRadius: BorderRadius.circular(10),
-            boxShadow: enabled
-                ? [
-                    BoxShadow(
-                      color: AppColors.primary.withValues(alpha: 0.5),
-                      blurRadius: 22,
-                      offset: const Offset(0, 8),
-                    ),
-                  ]
-                : null,
+            color: enabled ? AppColors.primary : AppColors.darkCardHover,
+            borderRadius: BorderRadius.circular(8),
           ),
           child: InkWell(
             borderRadius: BorderRadius.circular(10),
@@ -1091,7 +1076,7 @@ class _PrimaryGradientButton extends StatelessWidget {
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
                         valueColor:
-                            AlwaysStoppedAnimation<Color>(AppColors.darkBg),
+                            AlwaysStoppedAnimation<Color>(Colors.white),
                       ),
                     )
                   : Row(
@@ -1100,7 +1085,7 @@ class _PrimaryGradientButton extends StatelessWidget {
                         Icon(icon,
                             size: 16,
                             color: enabled
-                                ? AppColors.darkBg
+                                ? Colors.white
                                 : AppColors.darkTextTertiary),
                         const SizedBox(width: 8),
                         Text(
@@ -1109,7 +1094,7 @@ class _PrimaryGradientButton extends StatelessWidget {
                             fontSize: 13.5,
                             fontWeight: FontWeight.w700,
                             color: enabled
-                                ? AppColors.darkBg
+                                ? Colors.white
                                 : AppColors.darkTextTertiary,
                           ),
                         ),

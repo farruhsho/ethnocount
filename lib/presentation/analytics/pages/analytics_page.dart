@@ -17,6 +17,8 @@ import 'package:ethnocount/domain/entities/user.dart';
 import 'package:ethnocount/presentation/analytics/bloc/analytics_bloc.dart';
 import 'package:ethnocount/presentation/analytics/widgets/commission_profit_card.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/date_range_field.dart';
+import 'package:ethnocount/presentation/common/forms/form_error.dart';
 import 'package:ethnocount/presentation/common/widgets/empty_state.dart';
 import 'package:ethnocount/presentation/dashboard/widgets/delta_chip.dart';
 import 'package:ethnocount/presentation/dashboard/widgets/kpi_card.dart';
@@ -592,7 +594,7 @@ class _PartnerProfitOverviewState extends State<_PartnerProfitOverview> {
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.trending_up,
+                    Icon(AppIcons.trending_up,
                         size: 18, color: Colors.green.shade600),
                     const SizedBox(width: 6),
                     Expanded(
@@ -741,7 +743,7 @@ class _TopPartnerRow extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.trending_up,
+                  Icon(AppIcons.trending_up,
                       size: 12, color: Colors.green.shade700),
                   const SizedBox(width: 4),
                   Text(
@@ -1458,11 +1460,13 @@ class _CurrencyPairCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                _pairFlag(model.pair),
-                style: const TextStyle(fontSize: 22),
-              ),
-              const SizedBox(width: 8),
+              if (_pairFlag(model.pair).isNotEmpty) ...[
+                Text(
+                  _pairFlag(model.pair),
+                  style: const TextStyle(fontSize: 22),
+                ),
+                const SizedBox(width: 8),
+              ],
               Expanded(
                 child: Text(
                   model.pair,
@@ -3362,16 +3366,18 @@ double _avgSize(TransferAnalyticsModel t) {
   return t.totalVolume / t.totalCount;
 }
 
+/// Флаги пары «USD/UZS» или «USD-UZS». '' — флагов нет (веб) или пара не
+/// распознана.
 String _pairFlag(String pair) {
   final parts = pair.split('/');
   if (parts.length == 2) {
-    return '${CurrencyUtils.flag(parts[0])} ${CurrencyUtils.flag(parts[1])}';
+    return CurrencyUtils.pairFlags(parts[0], parts[1], separator: ' ');
   }
   final parts2 = pair.split('-');
   if (parts2.length == 2) {
-    return '${CurrencyUtils.flag(parts2[0])} ${CurrencyUtils.flag(parts2[1])}';
+    return CurrencyUtils.pairFlags(parts2[0], parts2[1], separator: ' ');
   }
-  return '🏳️';
+  return CurrencyUtils.emojiFlagsSupported ? '🏳️' : '';
 }
 
 DateTime? _parseDate(String? iso) {
@@ -3522,6 +3528,9 @@ class _PartnersTab extends StatefulWidget {
 
 class _PartnersTabState extends State<_PartnersTab> {
   _PartnerPeriod _period = _PartnerPeriod.month;
+
+  /// Произвольный период из календаря; если задан — важнее чипа [_period].
+  DateRange? _customRange;
   List<Map<String, dynamic>> _topPartners = const [];
   List<Map<String, dynamic>> _allPartners = const [];
   List<Map<String, dynamic>> _profitByCurrency = const [];
@@ -3536,6 +3545,15 @@ class _PartnersTabState extends State<_PartnersTab> {
     _loadAll();
   }
 
+  String get _periodLabel {
+    final r = _customRange;
+    if (r == null) return _period.label;
+    final f = DateFormat('dd.MM.yyyy');
+    return r.days == 1
+        ? f.format(r.start)
+        : '${f.format(r.start)} – ${f.format(r.end)}';
+  }
+
   Future<void> _loadAll() async {
     setState(() {
       _loading = true;
@@ -3544,17 +3562,23 @@ class _PartnersTabState extends State<_PartnersTab> {
     });
     try {
       final client = Supabase.instance.client;
-      final start = _period.startDate?.toUtc().toIso8601String();
+      final custom = _customRange?.toUtcHalfOpen();
+      final start = custom?.from.toIso8601String() ??
+          _period.startDate?.toUtc().toIso8601String();
+      // p_end в RPC — «не включая» (created_at < p_end).
+      final end = custom?.toExclusive.toIso8601String();
       // Бухгалтер видит только свой филиал во всех RPC.
       final user = context.read<AuthBloc>().state.user;
       final branchScope = _branchScopeFor(user);
 
       final topParams = <String, dynamic>{'p_limit': 10};
       if (start != null) topParams['p_start'] = start;
+      if (end != null) topParams['p_end'] = end;
       if (branchScope != null) topParams['p_branch_id'] = branchScope;
 
       final profitParams = <String, dynamic>{'p_partner_only': true};
       if (start != null) profitParams['p_start'] = start;
+      if (end != null) profitParams['p_end'] = end;
       if (branchScope != null) profitParams['p_branch_id'] = branchScope;
 
       // Monthly chart всегда тянем за последние 12 месяцев — period
@@ -3612,7 +3636,7 @@ class _PartnersTabState extends State<_PartnersTab> {
         _unavailable = s.contains('PGRST') ||
             s.contains('42883') ||
             s.contains('does not exist');
-        if (!_unavailable) _error = s;
+        if (!_unavailable) _error = humanizeError(e);
       });
     }
   }
@@ -3666,13 +3690,31 @@ class _PartnersTabState extends State<_PartnersTab> {
                 ),
               ),
               _PartnerPeriodChips(
-                value: _period,
+                value: _customRange == null ? _period : null,
                 onChanged: (p) {
-                  setState(() => _period = p);
+                  setState(() {
+                    _period = p;
+                    _customRange = null;
+                  });
                   _loadAll();
                 },
               ),
             ],
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          Align(
+            alignment: Alignment.centerRight,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 340),
+              child: DateRangeField(
+                label: 'Свой период',
+                value: _customRange,
+                onChanged: (r) {
+                  setState(() => _customRange = r);
+                  _loadAll();
+                },
+              ),
+            ),
           ),
           const SizedBox(height: AppSpacing.lg),
 
@@ -3691,7 +3733,7 @@ class _PartnersTabState extends State<_PartnersTab> {
               KpiCard(
                 label: 'Переводов через партнёров',
                 primary: '$totalTransfers',
-                secondary: 'За «${_period.label}»',
+                secondary: 'За «$_periodLabel»',
                 icon: AppIcons.swap_horiz,
                 iconColor: AppColors.secondary,
               ),
@@ -3731,7 +3773,7 @@ class _PartnersTabState extends State<_PartnersTab> {
               child: Padding(
                 padding: const EdgeInsets.all(AppSpacing.md),
                 child: Text(
-                  'За «${_period.label}» партнёрских переводов не было.',
+                  'За «$_periodLabel» партнёрских переводов не было.',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
@@ -3801,7 +3843,9 @@ enum _PartnerPeriod {
 
 class _PartnerPeriodChips extends StatelessWidget {
   const _PartnerPeriodChips({required this.value, required this.onChanged});
-  final _PartnerPeriod value;
+
+  /// `null` — выбран произвольный период (ни один чип не активен).
+  final _PartnerPeriod? value;
   final ValueChanged<_PartnerPeriod> onChanged;
   @override
   Widget build(BuildContext context) {
@@ -3855,8 +3899,8 @@ class _MigrationNeededView extends StatelessWidget {
               ),
               const SizedBox(height: AppSpacing.sm),
               Text(
-                'Раздел требует миграций 034 и 036. Запусти '
-                '«supabase db push» или загрузи SQL-файлы в Supabase Dashboard.',
+                'Отчёты по партнёрам пока недоступны на сервере. '
+                'Сообщите администратору и нажмите «Повторить» позже.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,

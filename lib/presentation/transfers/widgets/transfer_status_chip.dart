@@ -7,8 +7,7 @@ import 'package:ethnocount/domain/entities/enums.dart';
 import 'package:ethnocount/domain/entities/transfer.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
-import 'package:ethnocount/presentation/transfers/bloc/transfer_bloc.dart';
-import 'package:ethnocount/presentation/transfers/widgets/accept_transfer_account_dialog.dart';
+import 'package:ethnocount/presentation/transfers/widgets/transfer_money_actions.dart';
 import 'package:ethnocount/presentation/transfers/widgets/dispatch_courier_dialog.dart';
 
 /// Палитра для статусов перевода в dark-fintech стиле.
@@ -198,13 +197,9 @@ class TransferAdvanceAction {
         if (!isInBranch(t.toBranchId)) return null;
         return TransferAdvanceAction(
           tooltip: 'Принять перевод → К выдаче',
-          run: () {
-            if (t.toAccountId.isNotEmpty) {
-              context.read<TransferBloc>().add(TransferConfirmRequested(t.id));
-            } else {
-              showAcceptTransferAccountDialog(context, t);
-            }
-          },
+          // Сводка «Получатель получит» в валюте получения + подтверждение
+          // (раньше — приём в один клик без проверки суммы).
+          run: () => TransferMoneyActions.accept(context, t),
         );
       case TransferStatus.toDelivery:
         final card = isCardTransfer(context, t);

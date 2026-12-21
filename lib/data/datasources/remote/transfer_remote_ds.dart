@@ -89,7 +89,7 @@ class TransferRemoteDataSource {
       q = q.gte('created_at', startDate.toIso8601String());
     }
     if (endDate != null) {
-      q = q.lte('created_at', endDate.toIso8601String());
+      q = q.lt('created_at', _nextDayStart(endDate).toIso8601String());
     }
     final search = query?.trim() ?? '';
     if (search.isNotEmpty) {
@@ -629,3 +629,11 @@ class TransferContactSnapshot {
   final String? info;
   final String? currency;
 }
+
+/// Конец периода «по дату включительно»: 00:00 дня, следующего за [endDate],
+/// в той же зоне, что и [endDate]. Фильтр `lt` по нему захватывает последний
+/// день целиком (раньше `lte <полночь>` его отрезал). День + 1 через
+/// конструктор — корректно на переходе на летнее время.
+DateTime _nextDayStart(DateTime endDate) => endDate.isUtc
+    ? DateTime.utc(endDate.year, endDate.month, endDate.day + 1)
+    : DateTime(endDate.year, endDate.month, endDate.day + 1);

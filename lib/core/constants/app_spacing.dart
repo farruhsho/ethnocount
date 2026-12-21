@@ -61,8 +61,29 @@ class AppSpacing {
   static const double iconXl = 32;
 
   // ─── Responsive breakpoints ───
+  // Legacy-хелперы `context.isMobile/isTablet/isDesktop/isWidescreen`
+  // опираются на эти значения — не менять (isDesktop ≥ 1200 используют
+  // страницы для выбора раскладки).
   static const double breakpointMobile = 600;
   static const double breakpointTablet = 900;
   static const double breakpointDesktop = 1200;
   static const double breakpointWidescreen = 1800;
+
+  // ─── Window size classes (Material 3) ───
+  // compact < 600 ≤ medium < 840 ≤ expanded < 1200 ≤ large < 1600 ≤ xlarge.
+  // См. `WindowSizeClass` (lib/core/utils/window_size.dart).
+  static const double windowMedium = 600;
+  static const double windowExpanded = 840;
+  static const double windowLarge = 1200;
+  static const double windowXLarge = 1600;
+
+  // ─── App shell (навигация) ───
+  /// Высота нижнего бара на compact.
+  static const double bottomBarHeight = 64;
+
+  /// Ширина NavigationRail на medium/expanded и свёрнутого сайдбара.
+  static const double navRailWidth = 80;
+
+  /// Ширина развёрнутого сайдбара на large/xlarge.
+  static const double sidebarWidth = 248;
 }

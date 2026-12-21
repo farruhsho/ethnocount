@@ -1,0 +1,10 @@
+[Unit]
+Description=EthnoLogistics: офсайт-копия restic (расписание, время UTC; Бишкек = UTC+6)
+
+[Timer]
+OnCalendar=*-*-* 21:40:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

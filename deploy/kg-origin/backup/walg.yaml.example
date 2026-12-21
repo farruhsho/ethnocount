@@ -1,0 +1,32 @@
+# Конфиг WAL-G для контейнера supabase-db (монтируется в /etc/wal-g).
+# На сервере: /etc/ethno/walg/walg.yaml, владелец 100:101 (postgres в
+# образе supabase/postgres), права 0640. Секреты — только здесь.
+#
+# Хранилище №1 — S3-совместимое (например, в Казахстане). Копия во
+# второе хранилище (вне СНГ) — rclone в walg-basebackup.sh.
+
+WALG_S3_PREFIX: s3://ethno-walg/prod
+AWS_ENDPOINT: https://s3.example.kz
+AWS_REGION: us-east-1
+AWS_S3_FORCE_PATH_STYLE: "true"
+AWS_ACCESS_KEY_ID: CHANGE_ME
+AWS_SECRET_ACCESS_KEY: CHANGE_ME
+
+# Сжатие (чистый Go, без cgo).
+WALG_COMPRESSION_METHOD: zstd
+
+# Шифрование OpenPGP. Ключ: gpg --quick-gen-key "ethno-walg" rsa4096 sign,encr never
+#   gpg --armor --export-secret-keys ethno-walg > /etc/ethno/walg/walg-pgp.asc
+# Копию ключа и пароль — офлайн у владельца: без них бэкап не восстановить.
+WALG_PGP_KEY_PATH: /etc/wal-g/walg-pgp.asc
+WALG_PGP_KEY_PASSPHRASE: CHANGE_ME
+
+# Подключение для backup-push (внутри контейнера, unix-сокет).
+PGHOST: /var/run/postgresql
+PGUSER: supabase_admin
+PGDATABASE: postgres
+
+WALG_UPLOAD_CONCURRENCY: "4"
+WALG_DOWNLOAD_CONCURRENCY: "4"
+# Полные (не дельта) base backup: проще и надёжнее восстановление.
+WALG_DELTA_MAX_STEPS: "0"

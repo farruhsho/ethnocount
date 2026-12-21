@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:equatable/equatable.dart';
+import 'package:ethnocount/core/errors/failures.dart';
 import 'package:ethnocount/domain/entities/transfer.dart';
 import 'package:ethnocount/domain/entities/enums.dart';
 import 'package:ethnocount/domain/usecases/transfer/create_transfer.dart';
@@ -264,12 +267,19 @@ class TransferBlocState extends Equatable {
   final String? errorMessage;
   final String? successMessage;
 
+  /// Команда (экземпляр события), результат которой несёт это состояние
+  /// `success`/`error`. `null` — состояние не от команды (список, realtime,
+  /// `loading`). По нему [TransferBlocCommands.runCommand] узнаёт ответ
+  /// именно на своё событие. Как и сообщения, не переносится `copyWith`.
+  final TransferEvent? completedCommand;
+
   const TransferBlocState({
     this.status = TransferBlocStatus.initial,
     this.transfers = const [],
     this.hasReachedMax = false,
     this.errorMessage,
     this.successMessage,
+    this.completedCommand,
   });
 
   TransferBlocState copyWith({
@@ -278,6 +288,7 @@ class TransferBlocState extends Equatable {
     bool? hasReachedMax,
     String? errorMessage,
     String? successMessage,
+    TransferEvent? completedCommand,
   }) {
     return TransferBlocState(
       status: status ?? this.status,
@@ -285,11 +296,13 @@ class TransferBlocState extends Equatable {
       hasReachedMax: hasReachedMax ?? this.hasReachedMax,
       errorMessage: errorMessage,
       successMessage: successMessage,
+      completedCommand: completedCommand,
     );
   }
 
   @override
-  List<Object?> get props => [status, transfers, hasReachedMax, errorMessage, successMessage];
+  List<Object?> get props =>
+      [status, transfers, hasReachedMax, errorMessage, successMessage, completedCommand];
 }
 
 // ─── BLoC ───
@@ -408,10 +421,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (transfer) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Transfer created — pending confirmation',
       )),
     );
@@ -441,10 +456,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (_) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Перевод обновлён',
       )),
     );
@@ -464,10 +481,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (_) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Transfer confirmed',
       )),
     );
@@ -483,10 +502,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (_) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Перевод отмечен как выдан',
       )),
     );
@@ -507,10 +528,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (fullyIssued) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: fullyIssued
             ? 'Перевод полностью выдан'
             : 'Выдано ${event.amount.toStringAsFixed(2)} — перевод остаётся открытым',
@@ -553,10 +576,12 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (_) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Перевод обновлён',
       )),
     );
@@ -576,12 +601,55 @@ class TransferBloc extends Bloc<TransferEvent, TransferBlocState> {
     result.fold(
       (failure) => emit(state.copyWith(
         status: TransferBlocStatus.error,
+        completedCommand: event,
         errorMessage: failure.message,
       )),
       (_) => emit(state.copyWith(
         status: TransferBlocStatus.success,
+        completedCommand: event,
         successMessage: 'Перевод передан курьеру',
       )),
     );
+  }
+}
+
+/// Команда с ожиданием ответа сервера — для форм, которые закрываются
+/// только после успеха (`confirmMoneyOp(onConfirm: …)`).
+extension TransferBlocCommands on TransferBloc {
+  /// Отправляет [event] и ждёт ответа обработчика именно этой команды:
+  /// состояния `success`/`error`, у которого
+  /// [TransferBlocState.completedCommand] — тот же экземпляр [event]
+  /// (сравнение по `identical`, не по `==`). Поэтому
+  ///   • `success` другой команды (например, предыдущей выдачи, которая
+  ///     ещё шла, когда диалог отвалился по таймауту) эту форму не
+  ///     закроет;
+  ///   • ошибка realtime-подписки на список (`completedCommand == null`)
+  ///     не считается ошибкой операции.
+  ///
+  /// При ошибке бросает [ServerFailure] с текстом сервера (его показывает
+  /// `FormErrorBanner`). Если ответа нет за [timeout] — `TimeoutException`
+  /// («операция могла пройти — проверьте журнал»). Так же честно уходит в
+  /// таймаут событие, отброшенное `droppable()`, пока такая же команда
+  /// ещё выполняется.
+  Future<void> runCommand(
+    TransferEvent event, {
+    Duration timeout = const Duration(seconds: 45),
+  }) async {
+    final completer = Completer<TransferBlocState>();
+    final sub = stream.listen((s) {
+      if (!completer.isCompleted && identical(s.completedCommand, event)) {
+        completer.complete(s);
+      }
+    });
+    try {
+      add(event);
+      final s = await completer.future.timeout(timeout);
+      if (s.status == TransferBlocStatus.error) {
+        final msg = (s.errorMessage ?? '').trim();
+        throw ServerFailure(msg.isEmpty ? 'Операция не проведена' : msg);
+      }
+    } finally {
+      await sub.cancel();
+    }
   }
 }

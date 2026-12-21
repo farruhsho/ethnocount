@@ -10,9 +10,12 @@ import 'package:ethnocount/domain/entities/branch.dart';
 import 'package:ethnocount/domain/entities/client.dart';
 import 'package:ethnocount/presentation/clients/bloc/client_bloc.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
+import 'package:ethnocount/presentation/clients/widgets/client_money_op_form.dart';
 import 'package:ethnocount/presentation/clients/widgets/convert_currency_dialog.dart';
+import 'package:ethnocount/presentation/clients/widgets/create_client_form.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
+import 'package:ethnocount/core/money/money.dart';
 /// Full-screen client detail (mobile). Shows hero balance card, per-currency
 /// wallets with conversion option, transactions list, and Telegram block.
 class ClientDetailScreen extends StatefulWidget {
@@ -402,133 +405,11 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> {
     required bool isDeposit,
     required String initialCurrency,
   }) {
-    showDialog<void>(
+    showClientMoneyOpForm(
       context: context,
-      builder: (_) => BlocProvider.value(
-        value: context.read<ClientBloc>(),
-        child: _SimpleOperationDialog(
-          client: client,
-          isDeposit: isDeposit,
-          initialCurrency: initialCurrency,
-        ),
-      ),
-    );
-  }
-}
-
-class _SimpleOperationDialog extends StatefulWidget {
-  const _SimpleOperationDialog({
-    required this.client,
-    required this.isDeposit,
-    required this.initialCurrency,
-  });
-
-  final Client client;
-  final bool isDeposit;
-  final String initialCurrency;
-
-  @override
-  State<_SimpleOperationDialog> createState() => _SimpleOperationDialogState();
-}
-
-class _SimpleOperationDialogState extends State<_SimpleOperationDialog> {
-  final _amountCtrl = TextEditingController();
-  final _descCtrl = TextEditingController();
-  String? _amountError;
-
-  @override
-  void dispose() {
-    _amountCtrl.dispose();
-    _descCtrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final amount = double.tryParse(_amountCtrl.text);
-    if (amount == null || amount <= 0) {
-      setState(() => _amountError = 'Введите сумму > 0');
-      return;
-    }
-    final desc = _descCtrl.text.trim().isEmpty ? null : _descCtrl.text.trim();
-    final bloc = context.read<ClientBloc>();
-    if (widget.isDeposit) {
-      bloc.add(ClientDepositRequested(
-        clientId: widget.client.id,
-        amount: amount,
-        description: desc,
-        currency: widget.initialCurrency,
-      ));
-    } else {
-      bloc.add(ClientDebitRequested(
-        clientId: widget.client.id,
-        amount: amount,
-        description: desc,
-        currency: widget.initialCurrency,
-      ));
-    }
-    Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final color = widget.isDeposit ? Colors.green : Colors.red;
-    return AlertDialog(
-      title: Row(
-        children: [
-          Icon(
-            widget.isDeposit
-                ? AppIcons.add_circle_outline
-                : AppIcons.remove_circle_outline,
-            color: color,
-          ),
-          const SizedBox(width: 8),
-          Text(widget.isDeposit
-              ? 'Пополнить ${widget.initialCurrency}'
-              : 'Списать ${widget.initialCurrency}'),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            widget.client.name,
-            style: const TextStyle(fontWeight: FontWeight.w500),
-          ),
-          const SizedBox(height: AppSpacing.md),
-          TextField(
-            controller: _amountCtrl,
-            autofocus: true,
-            decoration: InputDecoration(
-              labelText: 'Сумма',
-              suffixText: widget.initialCurrency,
-              border: const OutlineInputBorder(),
-              errorText: _amountError,
-            ),
-            keyboardType:
-                const TextInputType.numberWithOptions(decimal: true),
-            onChanged: (_) => setState(() => _amountError = null),
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          TextField(
-            controller: _descCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Комментарий',
-              border: OutlineInputBorder(),
-            ),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: _submit,
-          style: FilledButton.styleFrom(backgroundColor: color),
-          child: Text(widget.isDeposit ? 'Пополнить' : 'Списать'),
-        ),
-      ],
+      client: client,
+      isDeposit: isDeposit,
+      initialCurrency: initialCurrency,
     );
   }
 }
@@ -1012,16 +893,11 @@ class _ActionButtons extends StatelessWidget {
   }
 
   void _open(BuildContext context, {required bool isDeposit}) {
-    showDialog<void>(
+    showClientMoneyOpForm(
       context: context,
-      builder: (_) => BlocProvider.value(
-        value: context.read<ClientBloc>(),
-        child: _SimpleOperationDialog(
-          client: client,
-          isDeposit: isDeposit,
-          initialCurrency: client.currency,
-        ),
-      ),
+      client: client,
+      isDeposit: isDeposit,
+      initialCurrency: client.currency,
     );
   }
 }
@@ -1114,7 +990,7 @@ class _InfoCollapsible extends StatelessWidget {
           subtitle: Text(
             client.phone.isEmpty
                 ? client.country.toUpperCase()
-                : '${client.phone} · ${client.country.toUpperCase()}',
+                : '${displayClientPhone(client.phone)} · ${client.country.toUpperCase()}',
             style: TextStyle(
               fontSize: 11.5,
               color: scheme.onSurfaceVariant,
@@ -1222,7 +1098,7 @@ class _InfoCard extends StatelessWidget {
           _InfoRow(
             icon: AppIcons.phone,
             label: 'Телефон',
-            value: client.phone,
+            value: displayClientPhone(client.phone),
             color: AppColors.secondary,
           ),
           _Divider(),
@@ -1586,7 +1462,7 @@ class _TransactionRow extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${_formatDate(debit.createdAt)}${rate != null ? ' · 1 ${debit.currency} = ${rate.toStringAsFixed(rate < 10 ? 4 : 2)} ${deposit.currency}' : ''}',
+                  '${_formatDate(debit.createdAt)}${_rateLabel(rate, debit.currency, deposit.currency)}',
                   style: TextStyle(fontSize: 10.5, color: secondary),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -1666,5 +1542,16 @@ class _EmptyTxCard extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// « · 1 USD = 12 780 UZS» — курс конвертации в нотации проекта
+/// (сильная валюта слева), независимо от направления операции.
+String _rateLabel(double? multiplier, String from, String to) {
+  if (multiplier == null || multiplier <= 0) return '';
+  try {
+    return ' · ${Rate.fromMultiplierDouble(from: from, to: to, multiplier: multiplier).label}';
+  } on ArgumentError {
+    return '';
   }
 }

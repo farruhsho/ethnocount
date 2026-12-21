@@ -8,6 +8,7 @@ import 'package:ethnocount/core/theme/glassmorphism.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/auth/widgets/auth_text_field.dart';
 import 'package:ethnocount/presentation/common/animations/fade_slide.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 import 'package:ethnocount/presentation/common/widgets/ethno_logo.dart' show BrandWordmark;
 
 import 'package:ethnocount/core/icons/app_icons.dart';
@@ -60,7 +61,7 @@ class _RegisterPageState extends State<RegisterPage> {
           if (state.status == AuthStatus.error) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text(state.errorMessage ?? 'Ошибка создания'),
+                content: Text(humanizeError(state.errorMessage ?? 'Не удалось создать учётную запись.')),
                 backgroundColor: AppColors.error,
               ),
             );

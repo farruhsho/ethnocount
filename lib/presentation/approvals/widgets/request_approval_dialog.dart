@@ -5,8 +5,10 @@ import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/core/extensions/context_x.dart';
 import 'package:ethnocount/domain/entities/approval_request.dart';
 import 'package:ethnocount/domain/repositories/approval_repository.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
+
 /// Универсальный диалог запроса согласования у директора.
 ///
 /// Используется в местах, где accountant пытается выполнить деструктивную
@@ -57,9 +59,10 @@ class RequestApprovalDialog extends StatefulWidget {
 }
 
 class _RequestApprovalDialogState extends State<RequestApprovalDialog> {
+  final _formKey = GlobalKey<FormState>();
   final _reasonCtrl = TextEditingController();
   bool _submitting = false;
-  String? _error;
+  Object? _error;
 
   @override
   void dispose() {
@@ -68,11 +71,9 @@ class _RequestApprovalDialogState extends State<RequestApprovalDialog> {
   }
 
   Future<void> _submit() async {
+    if (_submitting) return;
+    if (!(_formKey.currentState?.validate() ?? false)) return;
     final reason = _reasonCtrl.text.trim();
-    if (reason.length < 3) {
-      setState(() => _error = 'Минимум 3 символа');
-      return;
-    }
     setState(() {
       _error = null;
       _submitting = true;
@@ -86,7 +87,7 @@ class _RequestApprovalDialogState extends State<RequestApprovalDialog> {
     if (!mounted) return;
     res.fold(
       (f) => setState(() {
-        _error = f.message;
+        _error = f;
         _submitting = false;
       }),
       (_) {
@@ -100,6 +101,17 @@ class _RequestApprovalDialogState extends State<RequestApprovalDialog> {
 
   @override
   Widget build(BuildContext context) {
+    return FormShortcuts(
+      onSubmit: _submit,
+      onCancel: () {
+        if (!_submitting) Navigator.of(context).pop(false);
+      },
+      autofocus: false,
+      child: _buildDialog(context),
+    );
+  }
+
+  Widget _buildDialog(BuildContext context) {
     return AlertDialog(
       title: Row(
         children: [
@@ -110,47 +122,57 @@ class _RequestApprovalDialogState extends State<RequestApprovalDialog> {
       ),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.summary,
-              style: const TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                height: 1.35,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.summary,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  height: 1.35,
+                ),
               ),
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            Text(
-              '${widget.action.label}: операция выполнится автоматически после одобрения директора.',
-              style: TextStyle(
-                fontSize: 12,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                height: 1.4,
+              const SizedBox(height: AppSpacing.sm),
+              Text(
+                '${widget.action.label}: операция выполнится автоматически после одобрения директора.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  height: 1.4,
+                ),
               ),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            TextField(
-              controller: _reasonCtrl,
-              enabled: !_submitting,
-              autofocus: true,
-              minLines: 2,
-              maxLines: 4,
-              decoration: InputDecoration(
-                labelText: 'Причина *',
-                hintText: 'Чтобы директор понимал контекст',
-                errorText: _error,
+              const SizedBox(height: AppSpacing.md),
+              Form(
+                key: _formKey,
+                child: ReasonField(
+                  controller: _reasonCtrl,
+                  label: 'Причина *',
+                  hint: 'Чтобы директор понимал контекст',
+                  enabled: !_submitting,
+                  autofocus: true,
+                ),
               ),
-              textInputAction: TextInputAction.newline,
-            ),
-          ],
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.sm),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Заявка не отправлена',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
       actions: [
         TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(false),
+          onPressed: _submitting
+              ? null
+              : () => Navigator.of(context).pop(false),
           child: const Text('Отмена'),
         ),
         FilledButton.icon(

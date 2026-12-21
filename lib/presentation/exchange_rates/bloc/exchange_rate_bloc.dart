@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:equatable/equatable.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:ethnocount/core/money/money.dart';
 import 'package:ethnocount/domain/entities/exchange_rate.dart';
 import 'package:ethnocount/domain/repositories/exchange_rate_repository.dart';
 
@@ -25,10 +26,16 @@ class ExchangeRateSetRequested extends ExchangeRateEvent {
   final String fromCurrency;
   final String toCurrency;
   final double rate;
+
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  /// Форма закрывается только по успеху.
+  final Completer<void>? completer;
+
   const ExchangeRateSetRequested({
     required this.fromCurrency,
     required this.toCurrency,
     required this.rate,
+    this.completer,
   });
   @override
   List<Object?> get props => [fromCurrency, toCurrency, rate];
@@ -129,16 +136,22 @@ class ExchangeRateBloc extends Bloc<ExchangeRateEvent, ExchangeRateBlocState> {
       rate: event.rate,
     );
 
+    final c = event.completer;
     result.fold(
-      (failure) => emit(state.copyWith(
-        isSubmitting: false,
-        errorMessage: failure.message,
-      )),
-      (data) => emit(state.copyWith(
-        isSubmitting: false,
-        successMessage:
-            'Курс ${event.fromCurrency}/${event.toCurrency} = ${event.rate} установлен',
-      )),
+      (failure) {
+        emit(state.copyWith(
+          isSubmitting: false,
+          errorMessage: failure.message,
+        ));
+        if (c != null && !c.isCompleted) c.completeError(failure);
+      },
+      (data) {
+        emit(state.copyWith(
+          isSubmitting: false,
+          successMessage: 'Курс ${_rateLabel(event)} установлен',
+        ));
+        if (c != null && !c.isCompleted) c.complete();
+      },
     );
   }
 
@@ -149,6 +162,19 @@ class ExchangeRateBloc extends Bloc<ExchangeRateEvent, ExchangeRateBlocState> {
       (failure) => emit(state.copyWith(errorMessage: failure.message)),
       (list) => emit(state.copyWith(currencies: list)),
     );
+  }
+
+  /// «1 USD = 12 780 UZS» в нотации CurrencyTier (без хвоста double).
+  static String _rateLabel(ExchangeRateSetRequested e) {
+    try {
+      return Rate.fromMultiplierDouble(
+        from: e.fromCurrency,
+        to: e.toCurrency,
+        multiplier: e.rate,
+      ).label;
+    } on ArgumentError {
+      return '${e.fromCurrency}/${e.toCurrency}';
+    }
   }
 
   @override

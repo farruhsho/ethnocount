@@ -1,0 +1,116 @@
+# EthnoLogistics — надстройка над официальным self-hosted Supabase.
+#
+# НЕ копия официального compose. Кладётся рядом с docker-compose.yml из
+# закреплённого коммита supabase/supabase (каталог docker/, см.
+# docs/deploy/README.md, шаг «Установка Supabase») и подключается явно:
+#
+#   sh run.sh config add docker-compose.override.yml
+#   # то же самое: COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml в .env
+#
+# (официальный run.sh задаёт COMPOSE_FILE, а при заданном COMPOSE_FILE
+# docker compose НЕ подхватывает docker-compose.override.yml автоматически).
+#
+# Требуется Docker Compose >= 2.24.4 (теги !reset / !override).
+#
+# Что меняет:
+#   * api-gw (Envoy/Kong) и Supavisor слушают только 127.0.0.1 —
+#     Docker публикует порты в обход ufw, поэтому привязка обязательна;
+#   * db — образ с WAL-G (ethno/db/Dockerfile) и непрерывный архив WAL;
+#   * caddy — TLS (DNS-01), same-origin веб + API, :8443 для RU-релеев.
+#
+# Ожидаемая раскладка на сервере:
+#   /opt/supabase/docker/                       — официальный каталог docker/
+#   /opt/supabase/docker/docker-compose.override.yml  — этот файл
+#   /opt/supabase/docker/ethno/                 — содержимое deploy/kg-origin/
+#   /etc/ethno/walg/walg.yaml                   — конфиг WAL-G (секреты, 0640 100:101)
+#   /srv/ethno/web -> web-releases/<время>      — build/web (относительный symlink,
+#                                                 атомарная выкладка, docs/deploy)
+#   /srv/ethno/dl, /srv/ethno/probe             — дистрибутивы и файл-проба
+
+services:
+
+  api-gw:
+    # Наружу шлюз не публикуется: к нему ходит только Caddy по сети compose
+    # (алиасы kong/envoy). Studio — через SSH-туннель на 127.0.0.1:8000.
+    ports: !override
+      - "127.0.0.1:${API_GW_HTTP_PORT:-8000}:8000/tcp"
+
+  supavisor:
+    # Пулер Postgres — только локально (бэкап-скрипты, SSH-туннель админа).
+    ports: !override
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+      - "127.0.0.1:${POOLER_PROXY_PORT_TRANSACTION}:6543"
+
+  db:
+    # Тот же образ Supabase + бинарник WAL-G. При обновлении стека меняйте
+    # SUPABASE_POSTGRES_IMAGE вместе с services.db.image официального файла.
+    image: ethno/supabase-postgres-walg:${ETHNO_DB_TAG:-17.6.1.136-walg3.0.10}
+    pull_policy: build
+    build:
+      context: ./ethno/db
+      args:
+        SUPABASE_POSTGRES_IMAGE: ${ETHNO_SUPABASE_POSTGRES_IMAGE:-supabase/postgres:17.6.1.136}
+        WALG_VERSION: ${ETHNO_WALG_VERSION:-v3.0.10}
+    volumes:
+      - ${ETHNO_WALG_DIR:-/etc/ethno/walg}:/etc/wal-g:ro
+    # Исходная команда официального compose + непрерывное архивирование WAL.
+    # archive_timeout=60 → RPO ≤ 1–5 мин. Параметры командной строки нельзя
+    # случайно перебить через ALTER SYSTEM.
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+      - -c
+      - log_min_messages=fatal
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60
+      - -c
+      - archive_command=/usr/local/bin/wal-g --config /etc/wal-g/walg.yaml wal-push %p
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  caddy:
+    container_name: ethno-caddy
+    image: ethno/caddy-dns:${ETHNO_CADDY_TAG:-2.11.9}
+    pull_policy: build
+    build:
+      context: ./ethno/caddy
+      args:
+        CADDY_DNS_MODULE: ${ACME_DNS_MODULE:-github.com/caddy-dns/desec}
+    restart: unless-stopped
+    depends_on:
+      api-gw:
+        condition: service_healthy
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      # Только для RU-релеев (PROXY v2). Файрвол хоста пускает сюда лишь их IP.
+      - "8443:8443/tcp"
+    environment:
+      DOMAIN: ${ETHNO_DOMAIN:?задайте ETHNO_DOMAIN в .env}
+      ACME_EMAIL: ${ACME_EMAIL:?задайте ACME_EMAIL в .env}
+      ACME_DNS_PROVIDER: ${ACME_DNS_PROVIDER:?задайте ACME_DNS_PROVIDER в .env}
+      ACME_DNS_TOKEN: ${ACME_DNS_TOKEN:?задайте ACME_DNS_TOKEN в .env}
+      RELAY_IPS: ${RELAY_IPS:?задайте RELAY_IPS в .env}
+      SUPABASE_GATEWAY: kong:8000
+    volumes:
+      - ./ethno/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Весь /srv/ethno целиком: тогда переключение symlink web → новая
+      # сборка видно сразу (bind mount самого symlink «застыл» бы на старой).
+      - ${ETHNO_SRV_DIR:-/srv/ethno}:/srv/ethno:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  caddy_data:
+  caddy_config:

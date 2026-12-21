@@ -1,16 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:ethnocount/core/constants/app_colors.dart';
 import 'package:ethnocount/core/constants/app_spacing.dart';
 import 'package:ethnocount/core/extensions/context_x.dart';
-import 'package:flutter/services.dart';
-import 'package:ethnocount/core/utils/phone_country.dart';
-import 'package:ethnocount/core/utils/phone_input_formatter.dart';
 import 'package:ethnocount/domain/entities/branch.dart';
 import 'package:ethnocount/domain/entities/client.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/clients/bloc/client_bloc.dart';
 import 'package:ethnocount/presentation/clients/widgets/client_detail_screen.dart';
+import 'package:ethnocount/presentation/clients/widgets/client_money_op_form.dart';
+import 'package:ethnocount/presentation/clients/widgets/create_client_form.dart';
 import 'package:ethnocount/presentation/clients/widgets/clients_list_pane.dart';
 import 'package:ethnocount/presentation/clients/widgets/convert_currency_dialog.dart';
 import 'package:ethnocount/presentation/common/widgets/empty_state.dart';
@@ -521,7 +521,7 @@ class _MobileLayout extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${client.counterpartyId} • ${client.phone}',
+                                '${client.counterpartyId} • ${displayClientPhone(client.phone)}',
                                 style: const TextStyle(fontSize: 13),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -568,13 +568,7 @@ class _MobileLayout extends StatelessWidget {
 }
 
 void _showCreateDialog(BuildContext context) {
-  showDialog(
-    context: context,
-    builder: (_) => BlocProvider.value(
-      value: context.read<ClientBloc>(),
-      child: const _CreateClientDialog(),
-    ),
-  );
+  showCreateClientForm(context);
 }
 
 // ─── Header ───
@@ -851,7 +845,7 @@ class _ClientTable extends StatelessWidget {
                     ],
                   ),
                 ),
-                DataCell(Text(client.phone)),
+                DataCell(Text(displayClientPhone(client.phone))),
                 DataCell(Text(client.country.isEmpty ? '—' : client.country)),
                 DataCell(Text(_branchLabel(client.branchId, branches))),
                 DataCell(_balancePill(context, client, balance)),
@@ -1112,12 +1106,11 @@ class _ClientActions extends StatelessWidget {
   }
 
   void _showOperationDialog(BuildContext context, {required bool isDeposit}) {
-    showDialog(
+    showClientMoneyOpForm(
       context: context,
-      builder: (_) => BlocProvider.value(
-        value: context.read<ClientBloc>(),
-        child: _TransactionDialog(client: client, isDeposit: isDeposit),
-      ),
+      client: client,
+      isDeposit: isDeposit,
+      initialCurrency: isDeposit ? client.currency : _initialFrom(),
     );
   }
 }
@@ -1531,189 +1524,6 @@ class _DesktopWalletRow extends StatelessWidget {
 }
 
 // ─── Transaction Dialog ───
-
-class _TransactionDialog extends StatefulWidget {
-  const _TransactionDialog({
-    required this.client,
-    required this.isDeposit,
-  });
-  final Client client;
-  final bool isDeposit;
-
-  @override
-  State<_TransactionDialog> createState() => _TransactionDialogState();
-}
-
-class _TransactionDialogState extends State<_TransactionDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _amountCtrl = TextEditingController();
-  final _descCtrl = TextEditingController();
-  late String _opCurrency;
-
-  static const _currencyChoices = [
-    'USD', 'USDT', 'EUR', 'RUB', 'UZS', 'TRY', 'AED', 'CNY', 'KZT', 'KGS', 'TJS',
-  ];
-
-  @override
-  void initState() {
-    super.initState();
-    _opCurrency = widget.client.walletCurrencies.isNotEmpty
-        ? widget.client.walletCurrencies.first
-        : widget.client.currency;
-  }
-
-  @override
-  void dispose() {
-    _amountCtrl.dispose();
-    _descCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final title = widget.isDeposit ? 'Пополнение счёта' : 'Списание со счёта';
-    final color = widget.isDeposit ? Colors.green : Colors.red;
-
-    return BlocListener<ClientBloc, ClientBlocState>(
-      listener: (context, state) {
-        if (state.status == ClientBlocStatus.success ||
-            state.status == ClientBlocStatus.error) {
-          Navigator.of(context).pop();
-        }
-      },
-      child: AlertDialog(
-        title: Row(
-          children: [
-            Icon(
-              widget.isDeposit
-                  ? AppIcons.add_circle_outline
-                  : AppIcons.remove_circle_outline,
-              color: color,
-            ),
-            const SizedBox(width: 8),
-            Text(title),
-          ],
-        ),
-        content: Form(
-          key: _formKey,
-          child: BlocBuilder<ClientBloc, ClientBlocState>(
-            builder: (context, st) {
-              final bal = st.selectedClient?.id == widget.client.id
-                  ? st.selectedBalance
-                  : null;
-              final fromBal = bal?.balancesByCurrency.keys ?? const <String>[];
-              final opts = <String>{
-                ...widget.client.walletCurrencies,
-                widget.client.currency,
-                ...fromBal,
-                ..._currencyChoices,
-              }.toList()
-                ..sort();
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-              Text(
-                'Клиент: ${widget.client.name}',
-                style: const TextStyle(fontWeight: FontWeight.w500),
-              ),
-              const SizedBox(height: AppSpacing.md),
-              DropdownButtonFormField<String>(
-                initialValue: _opCurrency,
-                decoration: const InputDecoration(
-                  labelText: 'Валюта операции',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.currency_exchange),
-                ),
-                items: opts
-                    .map((c) =>
-                        DropdownMenuItem(value: c, child: Text(c)))
-                    .toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _opCurrency = v);
-                },
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              TextFormField(
-                controller: _amountCtrl,
-                autofocus: true,
-                decoration: InputDecoration(
-                  labelText: 'Сумма',
-                  suffixText: _opCurrency,
-                  border: const OutlineInputBorder(),
-                ),
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                validator: (v) {
-                  if (v == null || v.isEmpty) return 'Введите сумму';
-                  if ((double.tryParse(v) ?? 0) <= 0) return 'Сумма > 0';
-                  return null;
-                },
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              TextFormField(
-                controller: _descCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Комментарий (необязательно)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-                ],
-              );
-            },
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Отмена'),
-          ),
-          BlocBuilder<ClientBloc, ClientBlocState>(
-            builder: (context, state) {
-              final isLoading =
-                  state.status == ClientBlocStatus.operating;
-              return FilledButton(
-                onPressed: isLoading ? null : _submit,
-                style:
-                    FilledButton.styleFrom(backgroundColor: color),
-                child: isLoading
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white),
-                      )
-                    : Text(widget.isDeposit ? 'Пополнить' : 'Списать'),
-              );
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _submit() {
-    if (!_formKey.currentState!.validate()) return;
-    final amount = double.parse(_amountCtrl.text);
-    final desc =
-        _descCtrl.text.isEmpty ? null : _descCtrl.text;
-
-    if (widget.isDeposit) {
-      context.read<ClientBloc>().add(ClientDepositRequested(
-            clientId: widget.client.id,
-            amount: amount,
-            description: desc,
-            currency: _opCurrency,
-          ));
-    } else {
-      context.read<ClientBloc>().add(ClientDebitRequested(
-            clientId: widget.client.id,
-            amount: amount,
-            description: desc,
-            currency: _opCurrency,
-          ));
-    }
-  }
-}
 
 // ─── Telegram Settings Block ───
 
@@ -2183,250 +1993,3 @@ class _TransactionTile extends StatelessWidget {
 }
 
 // ─── Create Client Dialog ───
-
-class _CreateClientDialog extends StatefulWidget {
-  const _CreateClientDialog();
-
-  @override
-  State<_CreateClientDialog> createState() => _CreateClientDialogState();
-}
-
-class _CreateClientDialogState extends State<_CreateClientDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _nameCtrl = TextEditingController();
-  final _phoneCtrl = TextEditingController();
-  final _countryCtrl = TextEditingController();
-  String _currency = 'USD';
-  String? _branchId;
-  CountryMatch? _detectedCountry;
-
-  static const _currencies = ['USD', 'USDT', 'EUR', 'RUB', 'UZS', 'TRY', 'AED', 'CNY', 'KZT', 'KGS', 'TJS'];
-
-  @override
-  void initState() {
-    super.initState();
-    _phoneCtrl.addListener(_onPhoneChanged);
-  }
-
-  void _onPhoneChanged() {
-    final match = PhoneCountryDetector.detect(_phoneCtrl.text);
-    if (match?.countryCode != _detectedCountry?.countryCode) {
-      setState(() {
-        _detectedCountry = match;
-        if (match != null) {
-          _countryCtrl.text = match.countryName;
-        }
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _phoneCtrl.removeListener(_onPhoneChanged);
-    _nameCtrl.dispose();
-    _phoneCtrl.dispose();
-    _countryCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final user = context.watch<AuthBloc>().state.user;
-    final branches =
-        filterBranchesByAccess(context.watch<DashboardBloc>().state.branches, user);
-    final effectiveBranchId =
-        _branchId ?? (branches.length == 1 ? branches.first.id : null);
-
-    return BlocListener<ClientBloc, ClientBlocState>(
-      listener: (context, state) {
-        if (state.status == ClientBlocStatus.success ||
-            state.status == ClientBlocStatus.error) {
-          Navigator.of(context).pop();
-        }
-      },
-      child: AlertDialog(
-        title: const Row(
-          children: [
-            Icon(AppIcons.person_add),
-            SizedBox(width: 8),
-            Text('Новый клиент'),
-          ],
-        ),
-        content: Form(
-          key: _formKey,
-          child: SizedBox(
-            width: context.isDesktop ? 420 : double.maxFinite,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextFormField(
-                  controller: _nameCtrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Полное имя *',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(AppIcons.person_outline),
-                  ),
-                  validator: (v) =>
-                      (v == null || v.trim().isEmpty) ? 'Введите имя' : null,
-                ),
-                const SizedBox(height: AppSpacing.sm),
-                TextFormField(
-                  controller: _phoneCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Телефон *',
-                    border: const OutlineInputBorder(),
-                    prefixIcon: _detectedCountry != null
-                        ? Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: CountryBadge(match: _detectedCountry!, size: 24),
-                          )
-                        : const Icon(AppIcons.phone),
-                    suffixIcon: _detectedCountry != null
-                        ? Padding(
-                            padding: const EdgeInsets.only(right: 12),
-                            child: Chip(
-                              label: Text(
-                                _detectedCountry!.countryName,
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                          )
-                        : null,
-                    hintText: '+998 90 123 45 67',
-                  ),
-                  keyboardType: TextInputType.phone,
-                  inputFormatters: [
-                    PhoneInputFormatter(),
-                    LengthLimitingTextInputFormatter(kPhoneMaxFormattedLength),
-                  ],
-                  validator: (v) {
-                    if (v == null || v.trim().isEmpty) return 'Введите телефон';
-                    final digits = v.replaceAll(RegExp(r'[^\d]'), '');
-                    if (digits.length < 10) return 'Номер слишком короткий (мин. 10 цифр)';
-                    if (digits.length > kPhoneMaxDigits) return 'Номер слишком длинный (макс. $kPhoneMaxDigits цифр)';
-                    return null;
-                  },
-                ),
-                const SizedBox(height: AppSpacing.sm),
-                TextFormField(
-                  controller: _countryCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Страна',
-                    border: const OutlineInputBorder(),
-                    prefixIcon: _detectedCountry != null
-                        ? Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: CountryBadge(match: _detectedCountry!, size: 24),
-                          )
-                        : const Icon(AppIcons.flag),
-                    helperText: _detectedCountry != null
-                        ? 'Определено по номеру телефона'
-                        : null,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.sm),
-                if (branches.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: AppSpacing.sm),
-                    child: Text(
-                      'Нет доступных филиалов. Клиента можно создать после назначения филиала.',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                        fontSize: 13,
-                      ),
-                    ),
-                  )
-                else
-                  DropdownButtonFormField<String>(
-                    initialValue: effectiveBranchId != null &&
-                            branches.any((b) => b.id == effectiveBranchId)
-                        ? effectiveBranchId
-                        : null,
-                    decoration: const InputDecoration(
-                      labelText: 'Филиал *',
-                      border: OutlineInputBorder(),
-                      prefixIcon: Icon(AppIcons.account_tree),
-                    ),
-                    items: branches
-                        .map((b) => DropdownMenuItem(
-                              value: b.id,
-                              child: Text(b.name),
-                            ))
-                        .toList(),
-                    onChanged: (v) => setState(() => _branchId = v),
-                    validator: (_) => effectiveBranchId == null
-                        ? 'Выберите филиал'
-                        : null,
-                  ),
-                const SizedBox(height: AppSpacing.sm),
-                DropdownButtonFormField<String>(
-                  key: ValueKey('client-curr-$_currency'),
-                  initialValue: _currency,
-                  decoration: const InputDecoration(
-                    labelText: 'Основная валюта *',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(AppIcons.currency_exchange),
-                  ),
-                  items: _currencies
-                      .map((c) => DropdownMenuItem(
-                            value: c,
-                            child: Text(c),
-                          ))
-                      .toList(),
-                  onChanged: (v) => setState(() => _currency = v ?? 'USD'),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Отмена'),
-          ),
-          BlocBuilder<ClientBloc, ClientBlocState>(
-            builder: (context, state) {
-              final isLoading =
-                  state.status == ClientBlocStatus.operating;
-              return FilledButton.icon(
-                onPressed:
-                    (isLoading || branches.isEmpty) ? null : _submit,
-                icon: isLoading
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white),
-                      )
-                    : const Icon(AppIcons.check),
-                label: const Text('Создать'),
-              );
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _submit() {
-    if (!_formKey.currentState!.validate()) return;
-    final user = context.read<AuthBloc>().state.user;
-    final branches = filterBranchesByAccess(
-      context.read<DashboardBloc>().state.branches,
-      user,
-    );
-    final bid =
-        _branchId ?? (branches.length == 1 ? branches.first.id : null);
-    if (bid == null || bid.isEmpty) return;
-    context.read<ClientBloc>().add(ClientCreateRequested(
-          name: _nameCtrl.text.trim(),
-          phone: _phoneCtrl.text.trim(),
-          country: _countryCtrl.text.trim(),
-          currency: _currency,
-          branchId: bid,
-        ));
-  }
-}

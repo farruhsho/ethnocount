@@ -1,12 +1,17 @@
 {
-    "name": "ethnocount",
-    "short_name": "ethnocount",
+    "name": "EthnoLogistics",
+    "short_name": "Ethno",
+    "description": "Учёт переводов между филиалами",
+    "lang": "ru",
+    "dir": "ltr",
+    "id": ".",
     "start_url": ".",
+    "scope": ".",
     "display": "standalone",
-    "background_color": "#faf8f6",
-    "theme_color": "#0D0808",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "orientation": "any",
+    "background_color": "#0A0E17",
+    "theme_color": "#0A0E17",
+    "categories": ["finance", "business", "productivity"],
     "prefer_related_applications": false,
     "icons": [
         {

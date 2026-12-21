@@ -16,9 +16,9 @@ import 'package:ethnocount/domain/entities/transfer.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 import 'package:ethnocount/presentation/transfers/bloc/transfer_bloc.dart';
-import 'package:ethnocount/presentation/transfers/widgets/accept_transfer_account_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/dispatch_courier_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/edit_transfer_dialog.dart';
+import 'package:ethnocount/presentation/transfers/widgets/transfer_money_actions.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_status_chip.dart';
 
 /// Управление в-полёте переводами: три таба по статусам, под каждым —
@@ -201,7 +201,7 @@ class _ManageTransfersPageState extends State<ManageTransfersPage>
                           // статуса (toDelivery и withCourier) — оператор
                           // решает, нужен ли курьерский шаг.
                           onIssue: (t.isToDelivery || t.isWithCourier)
-                              ? () => _handleIssue(context, t)
+                              ? () => _handleIssue(context, t, branchAccounts)
                               : null,
                           onAmend: t.isCreated
                               ? () => _showEditDialog(context, t)
@@ -219,23 +219,16 @@ class _ManageTransfersPageState extends State<ManageTransfersPage>
     );
   }
 
-  void _handleAccept(BuildContext context, Transfer t) {
-    if (t.toAccountId.isNotEmpty) {
-      context.read<TransferBloc>().add(TransferConfirmRequested(t.id));
-      return;
-    }
-    showAcceptTransferAccountDialog(context, t);
+  /// «Принять»: сводка с суммой «Получатель получит» в валюте получения и
+  /// подтверждение (раньше — приём в один клик без проверки суммы).
+  Future<void> _handleAccept(BuildContext context, Transfer t) async {
+    await TransferMoneyActions.accept(context, t);
   }
 
-  /// Открыть полный editor для pending перевода.
-  void _showEditDialog(BuildContext context, Transfer t) {
-    showDialog(
-      context: context,
-      builder: (ctx) => EditTransferDialog(
-        transfer: t,
-        onSaved: () => Navigator.of(ctx).pop(),
-      ),
-    );
+  /// Правка pending-перевода: форма с MoneyField/RateField, причиной и
+  /// подтверждением «было → стало».
+  Future<void> _showEditDialog(BuildContext context, Transfer t) async {
+    await EditTransferDialog.show(context, t);
   }
 
   /// Тип счёта получателя: true если КАРТА (курьер пропускается).
@@ -250,28 +243,21 @@ class _ManageTransfersPageState extends State<ManageTransfersPage>
     return acc?.type == AccountType.card;
   }
 
-  /// Выдача получателю: используем partial-RPC даже для «выдать всё»,
-  /// чтобы корректно списать баланс с физического счёта (карта/касса) и
-  /// записать ledger debit. Без этого касса оставалась бы с лишними деньгами.
-  void _handleIssue(BuildContext context, Transfer t) {
-    final remaining = t.remainingToIssue;
-    if (remaining <= 0) return;
-    if (t.toAccountId.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'У перевода нет счёта выдачи — выдайте через детальный диалог.',
-          ),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-      return;
-    }
-    context.read<TransferBloc>().add(TransferIssuePartialRequested(
-          transferId: t.id,
-          amount: remaining,
-          fromAccountId: t.toAccountId,
-        ));
+  /// Выдача получателю — тот же диалог, что и в «Переводах»: выбор счёта
+  /// (касса / карта), сумма (по умолчанию весь остаток, можно частично),
+  /// сводка и подтверждение. Проводится через issue_transfer_partial
+  /// (модель net-0).
+  Future<void> _handleIssue(
+    BuildContext context,
+    Transfer t,
+    Map<String, List<BranchAccount>> branchAccounts,
+  ) async {
+    await TransferMoneyActions.issue(
+      context,
+      t,
+      payoutAccounts: branchAccounts[t.toBranchId],
+      presetFullRemaining: true,
+    );
   }
 }
 

@@ -4,8 +4,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:ethnocount/core/constants/app_branding.dart';
 import 'package:ethnocount/core/constants/app_colors.dart';
 import 'package:ethnocount/core/constants/app_spacing.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/icons/app_icons.dart';
+import 'package:ethnocount/core/money/money.dart';
+import 'package:ethnocount/core/utils/currency_utils.dart';
 
 /// Tilted "thermal-printer" receipt preview matching the
 /// `transfer-create-desktop` reference design.
@@ -542,7 +543,7 @@ class _Hero extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            hasAmount ? received.formatCurrencyNoDecimals() : '—',
+            hasAmount ? MoneyFormat.formatDouble(received, toCurrency, withCode: false) : '—',
             style: GoogleFonts.jetBrainsMono(
               fontSize: 32,
               fontWeight: FontWeight.w800,
@@ -572,7 +573,7 @@ class _Hero extends StatelessWidget {
                 const TextSpan(text: 'Отправлено: '),
                 TextSpan(
                   text:
-                      '${amount.formatCurrencyNoDecimals()} $fromCurrency',
+                      MoneyFormat.formatDouble(amount, fromCurrency, exact: true),
                   style: GoogleFonts.jetBrainsMono(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
@@ -620,9 +621,12 @@ class _Lines extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // «1 сильная = X слабой», как в RateField (не множитель 0.00724…).
     final rateStr = fromCurrency == toCurrency
-        ? '1.000000'
-        : '1 $fromCurrency = ${_fmtRate(rate)} $toCurrency';
+        ? 'без конвертации'
+        : (!rate.isFinite || rate <= 0
+            ? '—'
+            : Rate.fromMultiplierDouble(from: fromCurrency, to: toCurrency, multiplier: rate).label);
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 12),
       decoration: const BoxDecoration(
@@ -635,13 +639,13 @@ class _Lines extends StatelessWidget {
           _ReceiptLine(label: 'Курс', value: rateStr, mono: true),
           _ReceiptLine(
             label: commissionLabel,
-            value: '${commission.formatCurrency()} $commissionCurrency',
+            value: MoneyFormat.formatDouble(commission, commissionCurrency, exact: true),
             sub: commissionPayer,
             mono: true,
           ),
           _ReceiptLine(
             label: 'Списание',
-            value: '${totalDebit.formatCurrencyNoDecimals()} $fromCurrency',
+            value: MoneyFormat.formatDouble(totalDebit, fromCurrency, exact: true),
             mono: true,
           ),
           _ReceiptLine(
@@ -663,12 +667,6 @@ class _Lines extends StatelessWidget {
     );
   }
 
-  String _fmtRate(double r) {
-    if (r <= 0) return '—';
-    if (r < 1) return r.toStringAsFixed(6);
-    if (r >= 1000) return r.toStringAsFixed(0);
-    return r.toStringAsFixed(r == r.roundToDouble() ? 0 : 4);
-  }
 }
 
 class _ReceiptLine extends StatelessWidget {
@@ -833,21 +831,32 @@ class _SignaturePainter extends CustomPainter {
   bool shouldRepaint(_) => false;
 }
 
-/// Helper to derive a country flag from a Branch's country/currency.
-/// Falls back to a globe emoji when unknown.
+/// Метка страны филиала (по адресу/стране): emoji-флаг (`🇺🇿`), а где
+/// emoji-флаги не рисуются (веб, см. [CurrencyUtils.emojiFlagsSupported]) —
+/// ISO-код страны (`UZ`). Неизвестная страна — `🌐` / `•`.
+/// Значение же служит ключом фильтра по странам в списке филиалов —
+/// оно различает страны на любой платформе.
 String flagForBranchCountry(String? country) {
-  if (country == null) return '🌐';
+  final iso = _branchCountryIso(country);
+  if (!CurrencyUtils.emojiFlagsSupported) return iso ?? '•';
+  if (iso == null) return '🌐';
+  // ISO-код → пара региональных индикаторов (U+1F1E6 = 'A').
+  return String.fromCharCodes(iso.codeUnits.map((u) => 0x1F1E6 + u - 0x41));
+}
+
+String? _branchCountryIso(String? country) {
+  if (country == null) return null;
   final c = country.trim().toLowerCase();
-  if (c.contains('узб') || c.startsWith('uz')) return '🇺🇿';
-  if (c.contains('рос') || c.startsWith('ru')) return '🇷🇺';
-  if (c.contains('каз') || c.startsWith('kz')) return '🇰🇿';
-  if (c.contains('тур') || c.startsWith('tr')) return '🇹🇷';
-  if (c.contains('кит') || c.startsWith('cn')) return '🇨🇳';
-  if (c.contains('бел') || c.startsWith('by')) return '🇧🇾';
+  if (c.contains('узб') || c.startsWith('uz')) return 'UZ';
+  if (c.contains('рос') || c.startsWith('ru')) return 'RU';
+  if (c.contains('каз') || c.startsWith('kz')) return 'KZ';
+  if (c.contains('тур') || c.startsWith('tr')) return 'TR';
+  if (c.contains('кит') || c.startsWith('cn')) return 'CN';
+  if (c.contains('бел') || c.startsWith('by')) return 'BY';
   if (c.contains('ары') || c.contains('оаэ') || c.startsWith('ae')) {
-    return '🇦🇪';
+    return 'AE';
   }
-  return '🌐';
+  return null;
 }
 
 /// Helper: short uppercase code for a branch — uses [Branch.code] if present,

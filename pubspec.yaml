@@ -69,6 +69,8 @@ dependencies:
   file_selector: ^1.1.0
   file_picker: ^8.1.6
   http: ^1.6.0
+  decimal: ^3.2.7
+  phone_numbers_parser: ^9.2.6
 
 dev_dependencies:
   flutter_test:
@@ -82,6 +84,7 @@ dev_dependencies:
   bloc_test: any
   mocktail: ^1.0.4
   image: ^4.3.0
+  flutter_native_splash: ^2.4.4
 
 flutter:
   uses-material-design: true
@@ -90,8 +93,11 @@ flutter:
     - assets/images/
     - assets/icons/
     - assets/animations/
+    # Шрифты бандлятся локально (Inter, JetBrains Mono, OFL): google_fonts берёт
+    # их из ассетов, сеть не нужна — Google CDN недоступен при блокировках/в КНР.
+    - assets/google_fonts/
 
-  # Fonts are managed via google_fonts
+  # Fonts are managed via google_fonts (bundled, allowRuntimeFetching=false)
 
 # Иконки лаунчера (все платформы) из PNG — экспорт 1024×1024 или 512×512 из assets/icons/ethno.svg.
 # Генерация: dart run flutter_launcher_icons

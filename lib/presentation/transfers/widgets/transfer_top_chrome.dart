@@ -72,7 +72,7 @@ class TransferTopChrome extends StatelessWidget implements PreferredSizeWidget {
       widgets.add(const Padding(
         padding: EdgeInsets.symmetric(horizontal: 8),
         child: Icon(
-          Icons.chevron_right,
+          AppIcons.chevron_right,
           size: 14,
           color: AppColors.darkTextDisabled,
         ),

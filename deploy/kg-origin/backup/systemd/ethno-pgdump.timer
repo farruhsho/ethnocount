@@ -1,0 +1,10 @@
+[Unit]
+Description=EthnoLogistics: логический дамп pg_dump + age (расписание, время UTC; Бишкек = UTC+6)
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 UTC
+Persistent=true
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target

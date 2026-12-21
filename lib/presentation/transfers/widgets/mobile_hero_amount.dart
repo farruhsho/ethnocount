@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'package:ethnocount/core/constants/app_colors.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/icons/app_icons.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
+import 'package:ethnocount/core/money/money.dart';
+import 'package:ethnocount/presentation/common/forms/money_input_formatter.dart';
 
 /// Vertically-stacked hero amount card from `transfer-create-mobile`.
 ///
@@ -55,7 +55,7 @@ class MobileHeroAmount extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final amount = double.tryParse(amountController.text) ?? 0;
+    final amount = MoneyParser.tryParse(amountController.text)?.toDouble() ?? 0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -81,6 +81,7 @@ class MobileHeroAmount extends StatelessWidget {
         const SizedBox(height: 12),
         _QuickChips(
           balance: balance,
+          currency: fromCurrency,
           onPick: onQuickPick,
           onMax: onMaxPick,
         ),
@@ -123,7 +124,7 @@ class _HeroCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final amount = double.tryParse(amountController.text) ?? 0;
+    final amount = MoneyParser.tryParse(amountController.text)?.toDouble() ?? 0;
     final received0 = amount > 0;
     return Container(
       padding: const EdgeInsets.fromLTRB(18, 22, 18, 18),
@@ -157,7 +158,10 @@ class _HeroCard extends StatelessWidget {
             onChanged: onAmountChanged,
             textAlign: TextAlign.center,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [DecimalInputFormatter()],
+            // Разряды на лету, «,» → «.», точность — по валюте счёта.
+            inputFormatters: [
+              MoneyInputFormatter(maxFractionDigits: CurrencyCatalog.minorUnits(fromCurrency)),
+            ],
             style: GoogleFonts.jetBrainsMono(
               fontSize: 42,
               fontWeight: FontWeight.w800,
@@ -202,7 +206,7 @@ class _HeroCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            received0 ? received.formatCurrencyNoDecimals() : '—',
+            received0 ? MoneyFormat.formatDouble(received, toCurrency, withCode: false) : '—',
             style: GoogleFonts.jetBrainsMono(
               fontSize: 28,
               fontWeight: FontWeight.w800,
@@ -261,7 +265,7 @@ class _AccountPill extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  '· ${balance.formatCurrencyNoDecimals()} доступно',
+                  '· ${MoneyFormat.formatDouble(balance, currency, withCode: false, exact: true)} доступно',
                   style: GoogleFonts.inter(
                     fontSize: 11.5,
                     color: AppColors.darkTextTertiary,
@@ -278,7 +282,7 @@ class _AccountPill extends StatelessWidget {
                 ),
               const SizedBox(width: 4),
               const Icon(
-                Icons.keyboard_arrow_down_rounded,
+                AppIcons.expand_more,
                 size: 14,
                 color: AppColors.darkTextTertiary,
               ),
@@ -323,7 +327,7 @@ class _CurrencyPill extends StatelessWidget {
               ),
               const SizedBox(width: 3),
               const Icon(
-                Icons.keyboard_arrow_down_rounded,
+                AppIcons.expand_more,
                 size: 13,
                 color: AppColors.primary,
               ),
@@ -394,7 +398,7 @@ class _InsufficientBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Недостаточно: доступно ${balance.formatCurrencyNoDecimals()} $currency',
+              'Недостаточно: доступно ${MoneyFormat.formatDouble(balance, currency, exact: true)}',
               style: GoogleFonts.inter(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
@@ -411,14 +415,28 @@ class _InsufficientBanner extends StatelessWidget {
 class _QuickChips extends StatelessWidget {
   const _QuickChips({
     required this.balance,
+    required this.currency,
     required this.onPick,
     required this.onMax,
   });
   final double balance;
+  final String currency;
   final ValueChanged<double> onPick;
   final VoidCallback onMax;
 
-  static const _quickValues = [100, 500, 1000, 5000, 10000];
+  /// Быстрые суммы зависят от валюты: для UZS 100 — бессмысленно мало.
+  List<int> get _quickValues => switch (currency.toUpperCase()) {
+        'UZS' => const [100000, 500000, 1000000, 5000000, 10000000],
+        'KZT' => const [10000, 50000, 100000, 500000, 1000000],
+        'KGS' || 'RUB' || 'TJS' => const [1000, 5000, 10000, 50000, 100000],
+        _ => const [100, 500, 1000, 5000, 10000],
+      };
+
+  static String _short(int v) {
+    if (v >= 1000000) return '${v ~/ 1000000} млн';
+    if (v >= 1000) return '${v ~/ 1000} тыс';
+    return '$v';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -428,7 +446,7 @@ class _QuickChips extends StatelessWidget {
         children: [
           for (final v in _quickValues) ...[
             _Chip(
-              label: v.toDouble().formatCurrencyNoDecimals(),
+              label: _short(v),
               onTap: () => onPick(v.toDouble()),
               accent: false,
             ),
@@ -494,11 +512,11 @@ class _RateStrip extends StatelessWidget {
   final String toCurrency;
   final double rate;
 
+  /// «1 сильная = X слабой» (как в RateField), а не множитель 0.00724…
   String _fmtRate() {
-    if (rate <= 0) return '—';
-    if (rate < 1) return rate.toStringAsFixed(6);
-    if (rate >= 1000) return rate.toStringAsFixed(0);
-    return rate.toStringAsFixed(rate == rate.roundToDouble() ? 0 : 4);
+    if (fromCurrency == toCurrency) return 'без конвертации';
+    if (!rate.isFinite || rate <= 0) return '—';
+    return Rate.fromMultiplierDouble(from: fromCurrency, to: toCurrency, multiplier: rate).label;
   }
 
   @override
@@ -531,7 +549,7 @@ class _RateStrip extends StatelessWidget {
                 ),
                 const SizedBox(height: 1),
                 Text(
-                  '1 $fromCurrency = ${_fmtRate()} $toCurrency',
+                  _fmtRate(),
                   style: GoogleFonts.jetBrainsMono(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,

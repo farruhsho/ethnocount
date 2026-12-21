@@ -103,7 +103,7 @@ class DealerRatesBlock extends StatelessWidget {
       onBuyChanged?.call();
       messenger.showSnackBar(SnackBar(
         content:
-            Text('Buy подставлен: 1 $baseCurrency = $rate $sourceCurrency'),
+            Text('Курс приёма подставлен: 1 $baseCurrency = $rate $sourceCurrency'),
         backgroundColor: Colors.green.shade700,
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 2),
@@ -260,7 +260,7 @@ class DealerRatesBlock extends StatelessWidget {
                   ),
                   const Spacer(),
                   if (spreadProfit > 0) ...[
-                    Icon(Icons.trending_up,
+                    Icon(AppIcons.trending_up,
                         size: 14, color: Colors.green.shade600),
                     const SizedBox(width: 4),
                     Text(

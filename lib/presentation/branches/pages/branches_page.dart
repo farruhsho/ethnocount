@@ -14,7 +14,9 @@ import 'package:ethnocount/domain/repositories/branch_repository.dart';
 import 'package:ethnocount/data/datasources/remote/ledger_remote_ds.dart';
 import 'package:ethnocount/presentation/approvals/approval_guards.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/branches/account_history.dart';
 import 'package:ethnocount/presentation/branches/widgets/branches_list_pane.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
@@ -1138,7 +1140,7 @@ Future<void> _confirmArchiveAccount(
   result.fold(
     (failure) => messenger.showSnackBar(
       SnackBar(
-        content: Text(failure.message),
+        content: Text(humanizeError(failure)),
         backgroundColor: Theme.of(context).colorScheme.error,
         behavior: SnackBarBehavior.floating,
       ),
@@ -1243,6 +1245,7 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
   final _codeCtrl = TextEditingController();
   String _currency = 'USD';
   bool _loading = false;
+  Object? _error;
   // null означает «без ограничений» (=все валюты).
   Set<String>? _supportedCurrencies;
 
@@ -1269,7 +1272,8 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
         key: _formKey,
         child: SizedBox(
           width: 400,
-          child: Column(
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
@@ -1320,7 +1324,17 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
                 value: _supportedCurrencies,
                 onChanged: (v) => setState(() => _supportedCurrencies = v),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Филиал не создан',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -1346,8 +1360,12 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     final repo = sl<BranchRepository>();
     final selected = _supportedCurrencies;
     final result = await repo.createBranch(
@@ -1361,13 +1379,7 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Ошибка: ${failure.message}'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1407,6 +1419,7 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
   late Set<String>? _supportedCurrencies;
   late final List<String>? _originalSupported;
   bool _loading = false;
+  Object? _error;
 
   static const _currencies = [
     'USD', 'USDT', 'EUR', 'RUB', 'UZS', 'AED', 'CNY', 'KZT', 'KGS', 'TJS', 'TRY',
@@ -1484,18 +1497,16 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
                 ),
                 if (_codeChanged) ...[
                   const SizedBox(height: AppSpacing.sm),
-                  TextFormField(
+                  // F6: смена кода — только с причиной (история кодов + аудит).
+                  ReasonField(
                     controller: _reasonCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Причина изменения кода *',
-                      border: OutlineInputBorder(),
-                      hintText: 'Например: переименование региона',
-                      helperText: 'Запишется в журнал branch_code_history',
-                    ),
-                    maxLines: 2,
-                    validator: (v) => _codeChanged && (v == null || v.trim().isEmpty)
-                        ? 'Укажите причину изменения кода'
-                        : null,
+                    label: 'Причина изменения кода *',
+                    hint: 'Например: переименование региона',
+                    quickReasons: const [
+                      'Ошибка в коде',
+                      'Переименование филиала',
+                      'Унификация кодов',
+                    ],
                   ),
                 ],
                 const SizedBox(height: AppSpacing.sm),
@@ -1521,6 +1532,15 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
                   value: _supportedCurrencies,
                   onChanged: (v) => setState(() => _supportedCurrencies = v),
                 ),
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  FormErrorBanner(
+                    error: _error,
+                    title: 'Филиал не сохранён',
+                    onRetry: _submit,
+                    onDismiss: () => setState(() => _error = null),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1548,8 +1568,12 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
 
     final repo = sl<BranchRepository>();
     final newCode = _codeCtrl.text.trim().toUpperCase();
@@ -1575,13 +1599,7 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Ошибка: ${failure.message}'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1625,6 +1643,14 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
   late AccountType _type;
   late String _currency;
   bool _loading = false;
+  Object? _error;
+
+  /// F6: после первой операции валюта и тип счёта не меняются.
+  /// Пока проверяем или если проверить не удалось — тоже заблокированы.
+  bool _opsChecked = false;
+  bool? _hasOps;
+
+  bool get _lockCurrencyAndType => !_opsChecked || _hasOps != false;
 
   static const _currencies = ['USD', 'USDT', 'UZS', 'RUB', 'EUR', 'TRY', 'AED', 'CNY', 'KZT', 'KGS', 'TJS'];
 
@@ -1634,6 +1660,16 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     _nameCtrl = TextEditingController(text: widget.account.name);
     _type = widget.account.type;
     _currency = widget.account.currency;
+    accountHasOperations(
+      branchId: widget.branch.id,
+      accountId: widget.account.id,
+    ).then((has) {
+      if (!mounted) return;
+      setState(() {
+        _opsChecked = true;
+        _hasOps = has;
+      });
+    });
   }
 
   @override
@@ -1643,16 +1679,23 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    final locked = _hasOps != false;
+    final type = locked ? widget.account.type : _type;
+    final currency = locked ? widget.account.currency : _currency;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     // Правка счёта: accountant отправляет заявку директору, creator/director
     // правит напрямую (правило [[project-director-approval]]). Без этого гварда
     // редактирование счёта обходило согласование (archive был защищён, update — нет).
     final go = await context.guardUpdateBranchAccount(
       widget.account,
       name: _nameCtrl.text.trim(),
-      type: _type,
-      currency: _currency,
+      type: type,
+      currency: currency,
     );
     if (!mounted) return;
     if (!go) {
@@ -1664,19 +1707,13 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     final result = await repo.updateBranchAccount(
       accountId: widget.account.id,
       name: _nameCtrl.text.trim(),
-      type: _type,
-      currency: _currency,
+      type: type,
+      currency: currency,
     );
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Ошибка: ${failure.message}'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1696,8 +1733,9 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
       content: Form(
         key: _formKey,
         child: SizedBox(
-          width: 320,
-          child: Column(
+          width: 360,
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
@@ -1711,30 +1749,58 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               DropdownButtonFormField<AccountType>(
+                key: ValueKey('br-edit-acc-type-$_type-$_lockCurrencyAndType'),
                 initialValue: _type,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Тип счёта',
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
+                  suffixIcon: _lockCurrencyAndType
+                      ? const Icon(AppIcons.lock_outline, size: 18)
+                      : null,
                 ),
                 items: AccountType.values
                     .map((t) => DropdownMenuItem(
                         value: t, child: Text(t.displayName)))
                     .toList(),
-                onChanged: (v) => setState(() => _type = v ?? _type),
+                onChanged: _lockCurrencyAndType
+                    ? null
+                    : (v) => setState(() => _type = v ?? _type),
               ),
               const SizedBox(height: AppSpacing.sm),
               DropdownButtonFormField<String>(
-                initialValue: _currency,
-                decoration: const InputDecoration(
+                key: ValueKey(
+                    'br-edit-acc-curr-$_currency-$_lockCurrencyAndType'),
+                initialValue:
+                    _currencies.contains(_currency) ? _currency : null,
+                hint: Text(_currency),
+                decoration: InputDecoration(
                   labelText: 'Валюта',
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
+                  suffixIcon: _lockCurrencyAndType
+                      ? const Icon(AppIcons.lock_outline, size: 18)
+                      : null,
+                  helperText: !_opsChecked
+                      ? 'Проверяем историю счёта…'
+                      : (_hasOps != false ? accountLockHint(_hasOps) : null),
+                  helperMaxLines: 3,
                 ),
                 items: _currencies
                     .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                     .toList(),
-                onChanged: (v) => setState(() => _currency = v ?? _currency),
+                onChanged: _lockCurrencyAndType
+                    ? null
+                    : (v) => setState(() => _currency = v ?? _currency),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Счёт не сохранён',
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -1773,6 +1839,7 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
   AccountType _type = AccountType.cash;
   String _currency = 'USD';
   bool _loading = false;
+  Object? _error;
 
   // KGS/TRY добавлены (F14): без них dropdown падал по assert, если базовая
   // валюта филиала = KGS/TRY (initState ставит _currency = baseCurrency).
@@ -1839,6 +1906,15 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
                     .toList(),
                 onChanged: (v) => setState(() => _currency = v ?? 'USD'),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Счёт не создан',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
           ),
         ),
@@ -1864,8 +1940,12 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     final repo = sl<BranchRepository>();
     final result = await repo.createBranchAccount(
       branchId: widget.branch.id,
@@ -1876,13 +1956,7 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Ошибка: ${failure.message}'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
