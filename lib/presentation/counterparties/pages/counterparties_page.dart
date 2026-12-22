@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -3288,6 +3289,8 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               TextFormField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _name,
                 textCapitalization: TextCapitalization.words,
                 autofocus: true,
@@ -3321,6 +3324,8 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
                     textCtrl.text = _city.text;
                   }
                   return TextField(
+                    maxLength: FieldLimits.shortText,
+                    buildCounter: FieldLimits.noCounter,
                     controller: textCtrl,
                     focusNode: focusNode,
                     textCapitalization: TextCapitalization.words,
@@ -3393,6 +3398,8 @@ class _CreateCounterpartyDialogState extends State<_CreateCounterpartyDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.note,
+                buildCounter: FieldLimits.noCounter,
                 controller: _notes,
                 maxLines: 4,
                 minLines: 2,
@@ -3767,6 +3774,8 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               TextFormField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _name,
                 textCapitalization: TextCapitalization.words,
                 autovalidateMode: AutovalidateMode.onUserInteraction,
@@ -3795,6 +3804,8 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
                     textCtrl.text = _city.text;
                   }
                   return TextField(
+                    maxLength: FieldLimits.shortText,
+                    buildCounter: FieldLimits.noCounter,
                     controller: textCtrl,
                     focusNode: focusNode,
                     textCapitalization: TextCapitalization.words,
@@ -3854,6 +3865,8 @@ class _EditCounterpartyDialogState extends State<_EditCounterpartyDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.note,
+                buildCounter: FieldLimits.noCounter,
                 controller: _notes,
                 maxLines: 4,
                 minLines: 2,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -873,6 +874,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           ),
           const SizedBox(height: 6),
           TextField(
+            maxLength: FieldLimits.note,
+            buildCounter: FieldLimits.noCounter,
             controller: _descriptionCtrl,
             maxLines: 2,
             style: const TextStyle(
@@ -1670,6 +1673,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
           ),
         const SizedBox(height: AppSpacing.md),
         TextFormField(
+          maxLength: FieldLimits.personName,
+          buildCounter: FieldLimits.noCounter,
           controller: _senderNameCtrl,
           decoration: const InputDecoration(
             labelText: 'ФИО отправителя',
@@ -1690,6 +1695,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
         ),
         const SizedBox(height: AppSpacing.formFieldGap),
         TextFormField(
+          maxLength: FieldLimits.info,
+          buildCounter: FieldLimits.noCounter,
           controller: _senderInfoCtrl,
           decoration: const InputDecoration(
             labelText: 'Доп. инфо отправителя',
@@ -1745,6 +1752,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
             ),
         const SizedBox(height: AppSpacing.sm),
         TextFormField(
+          maxLength: FieldLimits.note,
+          buildCounter: FieldLimits.noCounter,
           controller: _descriptionCtrl,
           decoration: const InputDecoration(
             labelText: 'Назначение платежа',
@@ -1765,6 +1774,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
         ),
         const SizedBox(height: AppSpacing.md),
         TextFormField(
+          maxLength: FieldLimits.personName,
+          buildCounter: FieldLimits.noCounter,
           controller: _receiverNameCtrl,
           decoration: const InputDecoration(
             labelText: 'ФИО получателя',
@@ -1784,6 +1795,8 @@ class _CreateTransferPageState extends State<CreateTransferPage> {
         ),
         const SizedBox(height: AppSpacing.formFieldGap),
         TextFormField(
+          maxLength: FieldLimits.info,
+          buildCounter: FieldLimits.noCounter,
           controller: _receiverInfoCtrl,
           decoration: const InputDecoration(
             labelText: 'Доп. инфо получателя',

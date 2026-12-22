@@ -1,3 +1,4 @@
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -35,6 +36,8 @@ Future<void> showDispatchCourierDialog(BuildContext context, Transfer t) async {
             ),
             const SizedBox(height: AppSpacing.md),
             TextField(
+              maxLength: FieldLimits.personName,
+              buildCounter: FieldLimits.noCounter,
               controller: nameCtrl,
               decoration: const InputDecoration(
                 labelText: 'Имя курьера (необязательно)',

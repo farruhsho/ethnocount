@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -214,6 +215,8 @@ class _CreateClientFormState extends State<CreateClientForm> {
             ],
             const SizedBox(height: AppSpacing.md),
             TextFormField(
+              maxLength: FieldLimits.personName,
+              buildCounter: FieldLimits.noCounter,
               controller: _name,
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,

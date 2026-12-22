@@ -1,3 +1,4 @@
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -884,6 +885,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               // ── 4. Отправитель ─────────────────────────────
               const _SectionTitle('Отправитель (у нас)'),
               TextField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _senderName,
                 textCapitalization: TextCapitalization.words,
                 decoration: const InputDecoration(
@@ -903,6 +906,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.info,
+                buildCounter: FieldLimits.noCounter,
                 controller: _senderInfo,
                 decoration: const InputDecoration(
                   labelText: 'Доп. инфо отправителя',
@@ -922,6 +927,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                 const SizedBox(height: AppSpacing.sm),
               ],
               TextField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _receiverName,
                 textCapitalization: TextCapitalization.words,
                 decoration: const InputDecoration(
@@ -941,6 +948,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.info,
+                buildCounter: FieldLimits.noCounter,
                 controller: _receiverInfo,
                 decoration: const InputDecoration(
                   labelText: 'Доп. инфо (карта, паспорт)',
@@ -1051,6 +1060,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
 
               // ── 7. Описание ───────────────────────────────
               TextField(
+                maxLength: FieldLimits.note,
+                buildCounter: FieldLimits.noCounter,
                 controller: _desc,
                 maxLines: 2,
                 textCapitalization: TextCapitalization.sentences,
