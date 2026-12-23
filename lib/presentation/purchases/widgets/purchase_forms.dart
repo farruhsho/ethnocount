@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:decimal/decimal.dart' show RationalExt;
 
 import 'package:flutter/material.dart';
@@ -503,6 +504,8 @@ class _CreatePurchaseFormState extends State<CreatePurchaseForm> {
               ),
             const SizedBox(height: AppSpacing.md),
             TextFormField(
+              maxLength: FieldLimits.note,
+              buildCounter: FieldLimits.noCounter,
               controller: _desc,
               autofocus: wide,
               textCapitalization: TextCapitalization.sentences,
@@ -986,6 +989,8 @@ class _EditPurchaseFormState extends State<EditPurchaseForm> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             TextFormField(
+              maxLength: FieldLimits.note,
+              buildCounter: FieldLimits.noCounter,
               controller: _desc,
               maxLines: 3,
               minLines: 1,

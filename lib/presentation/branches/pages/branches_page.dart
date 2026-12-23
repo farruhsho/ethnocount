@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:ethnocount/core/constants/app_colors.dart';
@@ -1277,6 +1278,8 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
+                maxLength: FieldLimits.entityName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _nameCtrl,
                 autofocus: true,
                 decoration: const InputDecoration(
@@ -1468,6 +1471,8 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  maxLength: FieldLimits.entityName,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _nameCtrl,
                   autofocus: true,
                   decoration: const InputDecoration(
@@ -1739,6 +1744,8 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
+                maxLength: FieldLimits.entityName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _nameCtrl,
                 decoration: const InputDecoration(
                   labelText: 'Название',
@@ -1869,6 +1876,8 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
+                maxLength: FieldLimits.entityName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _nameCtrl,
                 autofocus: true,
                 decoration: const InputDecoration(
