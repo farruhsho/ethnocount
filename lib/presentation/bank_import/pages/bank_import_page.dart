@@ -8,9 +8,13 @@ import 'package:ethnocount/core/extensions/context_x.dart';
 import 'package:ethnocount/core/extensions/date_x.dart';
 import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/utils/branch_access.dart';
+import 'package:ethnocount/domain/entities/bank_transaction.dart';
 import 'package:ethnocount/domain/entities/branch_account.dart';
+import 'package:ethnocount/domain/entities/enums.dart';
+import 'package:ethnocount/domain/services/bank_import_service.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
 import 'package:ethnocount/presentation/bank_import/bloc/bank_import_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 import 'package:ethnocount/presentation/dashboard/bloc/dashboard_bloc.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
@@ -50,6 +54,30 @@ class _BankImportPageState extends State<BankImportPage> {
           file.bytes!,
           bankName: _bankNameCtrl.text.trim().isEmpty ? null : _bankNameCtrl.text.trim(),
         ));
+  }
+
+  BranchAccount? _selectedAccount(List<BranchAccount> accounts) {
+    for (final a in accounts) {
+      if (a.id == _selectedAccountId) return a;
+    }
+    return null;
+  }
+
+  /// Валюты строк выписки, не совпадающие с валютой [account]. Пустая
+  /// валюта строки (в выписке её нет) = валюта счёта — не конфликт.
+  /// Сервер (094) проверяет то же самое и отклоняет импорт целиком;
+  /// здесь — чтобы показать причину до нажатия «Импортировать».
+  static List<String> _foreignCurrencies(
+    List<BankTransaction> txs,
+    BranchAccount? account,
+  ) {
+    if (account == null) return const [];
+    final own = BankImportService.normalizeCurrency(account.currency);
+    final foreign = <String>{
+      for (final t in txs)
+        if (t.currency.isNotEmpty && t.currency != own) t.currency,
+    };
+    return foreign.toList()..sort();
   }
 
   void _doImport() {
@@ -92,16 +120,11 @@ class _BankImportPageState extends State<BankImportPage> {
             );
             context.go('/ledger');
           }
-          if (state.status == BankImportStatus.error) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(state.errorMessage ?? 'Ошибка'),
-                backgroundColor: Colors.red,
-              ),
-            );
-          }
         },
         builder: (context, state) {
+          final selectedAccount = _selectedAccount(accounts);
+          final foreignCurrencies =
+              _foreignCurrencies(state.transactions, selectedAccount);
           return SingleChildScrollView(
             padding: const EdgeInsets.all(AppSpacing.lg),
             child: Column(
@@ -145,6 +168,16 @@ class _BankImportPageState extends State<BankImportPage> {
                           icon: const Icon(AppIcons.upload_file),
                           label: const Text('Выбрать файл'),
                         ),
+                        if (state.status == BankImportStatus.error &&
+                            state.transactions.isEmpty) ...[
+                          const SizedBox(height: 12),
+                          FormErrorBanner(
+                            error: state.errorMessage ??
+                                'Не удалось прочитать файл выписки.',
+                            title: 'Файл не загружен',
+                            onRetry: _pickFile,
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -193,19 +226,33 @@ class _BankImportPageState extends State<BankImportPage> {
                             },
                           ),
                           const SizedBox(height: 12),
-                          DropdownButtonFormField<String>(
-                            initialValue: _selectedAccountId,
-                            decoration: const InputDecoration(
-                              labelText: 'Счёт/карта',
-                              prefixIcon: Icon(AppIcons.credit_card),
+                          // Счёт — поиском (у филиала бывает много карт);
+                          // ключ по филиалу сбрасывает выбор при его смене.
+                          SearchSelect<BranchAccount>(
+                            key: ValueKey('bank-import-acc-$_selectedBranchId'),
+                            items: accounts,
+                            value: _selectedAccount(accounts),
+                            itemKey: (a) => a.id,
+                            itemLabel: (a) => a.name,
+                            itemSubtitle: (a) =>
+                                '${a.type.displayName} · ${a.currency}'
+                                '${a.cardLast4 != null ? ' · •••• ${a.cardLast4}' : ''}',
+                            itemLeading: (a) => Icon(
+                              a.type == AccountType.card
+                                  ? AppIcons.credit_card
+                                  : AppIcons.account_balance_wallet,
+                              size: 20,
                             ),
-                            items: accounts
-                                .map((a) => DropdownMenuItem(
-                                      value: a.id,
-                                      child: Text('${a.name} (${a.type.displayName})'),
-                                    ))
-                                .toList(),
-                            onChanged: (v) => setState(() => _selectedAccountId = v),
+                            label: 'Счёт/карта',
+                            hint: _selectedBranchId == null
+                                ? 'Сначала выберите филиал'
+                                : 'Выберите счёт',
+                            dialogTitle: 'Счёт для импорта',
+                            recentKey: 'bank_import.account',
+                            enabled: _selectedBranchId != null &&
+                                accounts.isNotEmpty,
+                            onChanged: (a) =>
+                                setState(() => _selectedAccountId = a?.id),
                           ),
                           const SizedBox(height: 12),
                           TextField(
@@ -216,11 +263,35 @@ class _BankImportPageState extends State<BankImportPage> {
                               prefixIcon: Icon(AppIcons.category),
                             ),
                           ),
+                          if (foreignCurrencies.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            FormErrorBanner(
+                              title: 'Валюта выписки не совпадает со счётом',
+                              error: 'В выписке есть операции в '
+                                  '${foreignCurrencies.join(', ')}, а счёт '
+                                  '«${selectedAccount!.name}» — в '
+                                  '${selectedAccount.currency}. Выберите счёт '
+                                  'в валюте выписки.',
+                            ),
+                          ],
+                          if (state.status == BankImportStatus.error) ...[
+                            const SizedBox(height: 12),
+                            FormErrorBanner(
+                              error: state.errorMessage ??
+                                  'Импорт не выполнен.',
+                              title: 'Импорт не выполнен',
+                              onRetry: _selectedBranchId != null &&
+                                      _selectedAccountId != null
+                                  ? _doImport
+                                  : null,
+                            ),
+                          ],
                           const SizedBox(height: 20),
                           FilledButton.icon(
                             onPressed: state.status == BankImportStatus.importing ||
                                     _selectedBranchId == null ||
-                                    _selectedAccountId == null
+                                    _selectedAccountId == null ||
+                                    foreignCurrencies.isNotEmpty
                                 ? null
                                 : _doImport,
                             icon: state.status == BankImportStatus.importing
@@ -271,7 +342,9 @@ class _BankImportPageState extends State<BankImportPage> {
                                 cells: [
                                   DataCell(Text(tx.date.formatted)),
                                   DataCell(Text(
-                                    tx.amount.withCurrency(tx.currency),
+                                    tx.amount.withCurrency(tx.currency.isNotEmpty
+                                        ? tx.currency
+                                        : selectedAccount?.currency ?? ''),
                                     style: TextStyle(
                                       color: tx.isCredit ? Colors.green : Colors.red,
                                     ),

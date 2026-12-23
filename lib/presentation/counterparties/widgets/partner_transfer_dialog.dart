@@ -1,5 +1,5 @@
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
@@ -12,10 +12,10 @@ import 'package:ethnocount/core/icons/app_icons.dart';
 import 'package:ethnocount/core/utils/branch_access.dart';
 import 'package:ethnocount/core/utils/currency_tier.dart';
 import 'package:ethnocount/core/utils/currency_utils.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
 import 'package:ethnocount/domain/entities/enums.dart';
 import 'package:ethnocount/domain/repositories/exchange_rate_repository.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 import 'package:ethnocount/presentation/counterparties/widgets/account_option.dart';
 import 'package:ethnocount/presentation/transfers/widgets/contact_autocomplete_field.dart';
 import 'package:ethnocount/presentation/transfers/widgets/dealer_rates_block.dart';
@@ -76,9 +76,10 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
   // RPC проверяет idempotency_key на unique violation.
   late final String _idempotencyKey;
 
+  final _formKey = GlobalKey<FormState>();
   String? _accountId;
   String _payoutMethod = 'cash';
-  final _amount = TextEditingController();
+  final _amount = MoneyEditingController();
 
   // ── Cross-currency (для получателя) ───────────────────────────
   /// Валюта получения. По умолчанию = валюта счёта-источника.
@@ -118,7 +119,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
   List<AccountOption> _accounts = const [];
   Map<String, double> _balances = const {};
   bool _loadingAccounts = true;
-  String? _accountsError;
+  Object? _accountsError;
 
   /// Список последних получателей через ЭТОГО партнёра. Подгружается
   /// async на старте; если миграция 035 не применена — список пустой
@@ -133,7 +134,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
   final Map<String, double> _liveRateHints = <String, double>{};
 
   bool _saving = false;
-  String? _error;
+  Object? _error;
 
   @override
   void initState() {
@@ -242,7 +243,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
     } catch (e) {
       _deferSetState(() {
         _loadingAccounts = false;
-        _accountsError = e.toString();
+        _accountsError = e;
       });
     }
   }
@@ -275,17 +276,23 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
 
   String get _payoutCurrency => (_toCurrency ?? _sourceCurrency).toUpperCase();
 
-  double get _amountValue =>
-      double.tryParse(_amount.text.replaceAll(',', '.')) ?? 0;
+  double get _amountValue => _amount.doubleValue ?? 0;
 
-  double get _rateInput =>
-      double.tryParse(_exchangeRate.text.replaceAll(',', '.')) ?? 1;
+  /// Число из поля курса/комиссии: «12 700», «12700,5», «1.5». Разбор без
+  /// `double.parse`: запятая и пробелы-разделители допустимы.
+  static double? _parseNumber(String text) => MoneyParser.tryParse(
+        text,
+        maxFractionDigits: Rate.maxFractionDigits,
+      )?.toDouble();
 
-  double get _buyRateValue =>
-      double.tryParse(_buyRate.text.replaceAll(',', '.')) ?? 0;
+  double get _rateInput => _parseNumber(_exchangeRate.text) ?? 1;
 
-  double get _sellRateValue =>
-      double.tryParse(_sellRate.text.replaceAll(',', '.')) ?? 0;
+  double get _buyRateValue => _parseNumber(_buyRate.text) ?? 0;
+
+  double get _sellRateValue => _parseNumber(_sellRate.text) ?? 0;
+
+  /// Значение комиссии (% или фикс в валюте счёта).
+  double get _commissionInput => _parseNumber(_commissionValue.text) ?? 0;
 
   /// USD-эквивалент принятой суммы (amount / buy_rate). Сколько мы реально
   /// взяли «в базовой валюте» — это то, что партнёр нам должен.
@@ -320,7 +327,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
 
   /// Комиссия (в валюте источника, для preview).
   double get _commissionAmount {
-    final v = double.tryParse(_commissionValue.text.replaceAll(',', '.')) ?? 0;
+    final v = _commissionInput;
     if (v <= 0) return 0;
     if (_commissionType == CommissionType.percentage) {
       return (_amountValue * v) / 100.0;
@@ -416,24 +423,16 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
     }
   }
 
-  String _formatRate(double r) {
-    if (r == r.roundToDouble()) return r.toStringAsFixed(0);
-    return r.toString();
-  }
+  String _formatRate(double r) =>
+      MoneyFormat.forInput(Decimal.parse(r.toString()));
 
   Future<void> _submit() async {
+    if (_saving) return;
+    // Сумма, счёт и остаток проверяются у полей (MoneyField/SearchSelect).
+    if (!validateAppForm(_formKey)) return;
     final account = _selectedAccount;
     if (account == null) {
       setState(() => _error = 'Выберите счёт-источник');
-      return;
-    }
-    if (_amountValue <= 0) {
-      setState(() => _error = 'Введите сумму больше 0');
-      return;
-    }
-    if (_amountValue > (_balances[account.id] ?? 0)) {
-      setState(() => _error =
-          'Недостаточно средств. Доступно: ${(_balances[account.id] ?? 0).formatCurrencyNoDecimals()} ${account.currency}');
       return;
     }
     final receiverName = _receiverName.text.trim();
@@ -468,8 +467,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
         return;
       }
     }
-    final commissionValueRaw =
-        double.tryParse(_commissionValue.text.replaceAll(',', '.')) ?? 0;
+    final commissionValueRaw = _commissionInput;
     if (commissionValueRaw < 0) {
       setState(() => _error = 'Комиссия не может быть отрицательной');
       return;
@@ -548,7 +546,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _error = _humanizeError(e);
+        _error = _transferError(e);
       });
     }
   }
@@ -559,27 +557,39 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
   String _normalizedPhone(String raw) =>
       '+${raw.replaceAll(RegExp(r'[^\d]'), '')}';
 
-  String _humanizeError(Object e) {
+  /// Бизнес-ошибки RPC — понятным текстом; остальное переводит
+  /// FormErrorBanner (без имён функций и миграций).
+  Object _transferError(Object e) {
     final s = e.toString();
     if (s.contains('Insufficient funds')) {
       final m = RegExp(r'Available:\s*([\d.]+),\s*required:\s*([\d.]+)')
           .firstMatch(s);
-      if (m != null) {
-        return 'Недостаточно средств. Доступно: ${m.group(1)}, требуется: ${m.group(2)}';
-      }
-      return 'Недостаточно средств на выбранном счёте';
+      return HumanError(
+        message: m != null
+            ? 'Недостаточно средств. Доступно: ${m.group(1)}, '
+                'требуется: ${m.group(2)}'
+            : 'Недостаточно средств на выбранном счёте.',
+        kind: HumanErrorKind.insufficientFunds,
+        details: s,
+      );
     }
     if (s.contains('архивирован')) {
-      return 'Партнёр архивирован — операции запрещены. Разархивируйте его.';
-    }
-    if (s.contains('PGRST') || s.contains('42883')) {
-      return 'RPC create_partner_transfer не найдена или старой сигнатуры. '
-          'Примените миграцию 034.';
+      return HumanError(
+        message: 'Партнёр архивирован — операции запрещены. '
+            'Восстановите его из архива.',
+        kind: HumanErrorKind.validation,
+        details: s,
+      );
     }
     if (s.contains('Duplicate')) {
-      return 'Перевод уже был создан (двойной клик?). Обновите страницу.';
+      return HumanError(
+        message: 'Этот перевод уже создан (повторное нажатие). '
+            'Обновите список операций.',
+        kind: HumanErrorKind.duplicate,
+        details: s,
+      );
     }
-    return s;
+    return e;
   }
 
   @override
@@ -587,23 +597,25 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
     final scheme = Theme.of(context).colorScheme;
     final selected = _selectedAccount;
 
-    // Defensive: dropdowns не должны получить initialValue, которого нет
-    // в items, иначе Flutter падает с assertion.
-    final safeAccountId =
-        _accounts.any((a) => a.id == _accountId) ? _accountId : null;
     final commItems = _accounts
         .where((a) => selected == null || a.branchId == selected.branchId)
         .toList();
-    final safeCommAccId = commItems.any((a) => a.id == _commissionAccountId)
-        ? _commissionAccountId
-        : null;
+    final selectedCommAccount = commItems
+        .where((a) => a.id == _commissionAccountId)
+        .cast<AccountOption?>()
+        .firstWhere((_) => true, orElse: () => null);
+    final selectedBalance =
+        selected == null ? null : _balances[selected.id] ?? 0;
 
     // Список валют для «Валюта получения». Берём из настроек филиала,
     // если есть; иначе общий список.
     final payoutCurrencies = CurrencyUtils.supported;
     final isCrossCurrency = _sourceCurrency != _payoutCurrency;
 
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           Container(
@@ -640,7 +652,9 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
       content: SizedBox(
         width: 580,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -652,7 +666,17 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                   child: LinearProgressIndicator(minHeight: 2),
                 )
               else if (_accountsError != null)
-                _ErrorBox(text: 'Не удалось загрузить счета: $_accountsError')
+                FormErrorBanner(
+                  error: _accountsError,
+                  title: 'Не удалось загрузить счета',
+                  onRetry: () {
+                    setState(() {
+                      _accountsError = null;
+                      _loadingAccounts = true;
+                    });
+                    _loadAccounts();
+                  },
+                )
               else if (_accounts.isEmpty)
                 const _ErrorBox(
                   text: 'Нет доступных счетов. Сначала создайте счёт филиала.',
@@ -661,25 +685,23 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    DropdownButtonFormField<String>(
-                      initialValue: safeAccountId,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Наш счёт-источник *',
-                        border: OutlineInputBorder(),
-                        prefixIcon: Icon(AppIcons.account_balance, size: 20),
-                      ),
-                      items: _accounts
-                          .map((a) => DropdownMenuItem(
-                                value: a.id,
-                                child: Text(
-                                  a.displayLabel,
-                                  style: const TextStyle(fontSize: 13),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ))
-                          .toList(),
-                      onChanged: (v) {
+                    SearchSelect<AccountOption>(
+                      label: 'Наш счёт-источник *',
+                      dialogTitle: 'Счёт-источник',
+                      items: _accounts,
+                      value: selected,
+                      itemLabel: (a) => '[${a.currency.toUpperCase()}] ${a.name}',
+                      itemSubtitle: (a) => [
+                        if (a.branchName.isNotEmpty) a.branchName,
+                        'остаток ${MoneyFormat.formatDouble(_balances[a.id] ?? 0, a.currency)}',
+                      ].join(' · '),
+                      itemLeading: (_) =>
+                          const Icon(AppIcons.account_balance, size: 18),
+                      itemKey: (a) => a.id,
+                      recentKey: 'partner_transfer.source_account',
+                      requiredMessage: 'Выберите счёт-источник',
+                      onChanged: (acc) {
+                        final v = acc?.id;
                         setState(() {
                           _accountId = v;
                           // При смене счёта — сброс toCurrency и rate.
@@ -712,21 +734,14 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                 children: [
                   Expanded(
                     flex: 3,
-                    child: TextField(
+                    child: MoneyField(
                       controller: _amount,
-                      keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true),
-                      inputFormatters: [
-                        DecimalInputFormatter(),
-                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-                      ],
+                      currency: _sourceCurrency,
+                      label: 'Сумма к списанию *',
+                      available: selectedBalance == null
+                          ? null
+                          : Decimal.parse(selectedBalance.toString()),
                       onChanged: (_) => setState(() {}),
-                      decoration: InputDecoration(
-                        labelText: 'Сумма к списанию',
-                        border: const OutlineInputBorder(),
-                        suffixText: _sourceCurrency,
-                        prefixIcon: const Icon(AppIcons.payments, size: 20),
-                      ),
                     ),
                   ),
                   const SizedBox(width: AppSpacing.sm),
@@ -778,8 +793,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                   keyboardType: const TextInputType.numberWithOptions(
                       decimal: true),
                   inputFormatters: [
-                    DecimalInputFormatter(),
-                    FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+                    MoneyInputFormatter(
+                        maxFractionDigits: Rate.maxFractionDigits),
                   ],
                   onChanged: (_) => setState(() => _rateError = null),
                   decoration: InputDecoration(
@@ -808,10 +823,9 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                                 .primary),
                         const SizedBox(width: 6),
                         Text(
-                          '${_amountValue.formatCurrencyNoDecimals()} '
-                          '$_sourceCurrency  =  '
-                          '${_convertedAmount.formatCurrencyNoDecimals()} '
-                          '$_payoutCurrency',
+                          '${MoneyFormat.formatDouble(_amountValue, _sourceCurrency, exact: true)}'
+                          '  =  '
+                          '${MoneyFormat.formatDouble(_convertedAmount, _payoutCurrency)}',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -871,6 +885,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               // ── 4. Отправитель ─────────────────────────────
               const _SectionTitle('Отправитель (у нас)'),
               TextField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _senderName,
                 textCapitalization: TextCapitalization.words,
                 decoration: const InputDecoration(
@@ -890,6 +906,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.info,
+                buildCounter: FieldLimits.noCounter,
                 controller: _senderInfo,
                 decoration: const InputDecoration(
                   labelText: 'Доп. инфо отправителя',
@@ -909,6 +927,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                 const SizedBox(height: AppSpacing.sm),
               ],
               TextField(
+                maxLength: FieldLimits.personName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _receiverName,
                 textCapitalization: TextCapitalization.words,
                 decoration: const InputDecoration(
@@ -928,6 +948,8 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
               ),
               const SizedBox(height: AppSpacing.sm),
               TextField(
+                maxLength: FieldLimits.info,
+                buildCounter: FieldLimits.noCounter,
                 controller: _receiverInfo,
                 decoration: const InputDecoration(
                   labelText: 'Доп. инфо (карта, паспорт)',
@@ -979,8 +1001,13 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                       keyboardType: const TextInputType.numberWithOptions(
                           decimal: true),
                       inputFormatters: [
-                        DecimalInputFormatter(),
-                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+                        MoneyInputFormatter(
+                          maxFractionDigits:
+                              _commissionType == CommissionType.percentage
+                                  ? 2
+                                  : CurrencyCatalog.minorUnits(
+                                      _sourceCurrency),
+                        ),
                       ],
                       onChanged: (_) => setState(() {}),
                       decoration: InputDecoration(
@@ -1004,30 +1031,37 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
                         'Сначала выберите счёт-источник — счёт комиссии должен быть в том же филиале.',
                   )
                 else
-                  DropdownButtonFormField<String>(
-                    initialValue: safeCommAccId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Счёт зачисления комиссии',
-                      border: OutlineInputBorder(),
-                      helperText: 'Валюта берётся из этого счёта',
+                  SearchSelect<AccountOption>(
+                    key: ValueKey('commission-account-${selected?.branchId}'),
+                    label: 'Счёт зачисления комиссии',
+                    dialogTitle: 'Счёт комиссии',
+                    items: commItems,
+                    value: selectedCommAccount,
+                    itemLabel: (a) =>
+                        '[${a.currency.toUpperCase()}] ${a.name}',
+                    itemSubtitle: (a) => a.branchName.isEmpty
+                        ? null
+                        : a.branchName,
+                    itemKey: (a) => a.id,
+                    recentKey: 'partner_transfer.commission_account',
+                    onChanged: (a) =>
+                        setState(() => _commissionAccountId = a?.id),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Валюта комиссии берётся из этого счёта',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: scheme.onSurfaceVariant,
                     ),
-                    items: commItems
-                        .map((a) => DropdownMenuItem(
-                              value: a.id,
-                              child: Text(a.displayLabel,
-                                  style: const TextStyle(fontSize: 13),
-                                  overflow: TextOverflow.ellipsis),
-                            ))
-                        .toList(),
-                    onChanged: (v) =>
-                        setState(() => _commissionAccountId = v),
                   ),
               ],
               const SizedBox(height: AppSpacing.md),
 
               // ── 7. Описание ───────────────────────────────
               TextField(
+                maxLength: FieldLimits.note,
+                buildCounter: FieldLimits.noCounter,
                 controller: _desc,
                 maxLines: 2,
                 textCapitalization: TextCapitalization.sentences,
@@ -1059,29 +1093,15 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
 
               if (_error != null) ...[
                 const SizedBox(height: AppSpacing.sm),
-                Container(
-                  padding: const EdgeInsets.all(AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: AppColors.error.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(AppSpacing.radiusSm),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(AppIcons.warning_amber,
-                          size: 16, color: AppColors.error),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          _error!,
-                          style: TextStyle(
-                              color: AppColors.error, fontSize: 12),
-                        ),
-                      ),
-                    ],
-                  ),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Перевод не создан',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
                 ),
               ],
             ],
+          ),
           ),
         ),
       ),
@@ -1102,6 +1122,7 @@ class _PartnerTransferDialogState extends State<PartnerTransferDialog> {
           label: const Text('Создать перевод'),
         ),
       ],
+    ),
     );
   }
 }
@@ -1403,8 +1424,8 @@ class _CommissionModeChips extends StatelessWidget {
                 ),
                 icon: Icon(
                   m == CommissionMode.fromTransfer
-                      ? Icons.call_merge
-                      : Icons.account_balance_wallet_outlined,
+                      ? AppIcons.alt_route
+                      : AppIcons.account_balance_wallet,
                   size: 16,
                 ),
               ))

@@ -265,7 +265,7 @@ class _ContactAutocompleteFieldState extends State<ContactAutocompleteField> {
               : (_results.isNotEmpty
                   ? IconButton(
                       tooltip: 'Показать найденные',
-                      icon: const Icon(Icons.expand_more, size: 20),
+                      icon: const Icon(AppIcons.expand_more, size: 20),
                       onPressed: () {
                         _focusNode.requestFocus();
                         _showOverlay();
@@ -358,7 +358,7 @@ class _ContactTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(100),
                 ),
                 child: Text(
-                  '${CurrencyUtils.flag(cur)} $cur',
+                  CurrencyUtils.display(cur),
                   style: const TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w700,

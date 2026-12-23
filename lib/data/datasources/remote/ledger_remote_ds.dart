@@ -112,7 +112,7 @@ class LedgerRemoteDataSource {
       query = query.gte('created_at', startDate.toIso8601String());
     }
     if (endDate != null) {
-      query = query.lte('created_at', endDate.toIso8601String());
+      query = query.lt('created_at', _nextDayStart(endDate).toIso8601String());
     }
     final data = await query
         .order('created_at', ascending: false)
@@ -355,6 +355,9 @@ class LedgerRemoteDataSource {
       }
       return {
         'amount': tx.amount,
+        // '' — в выписке нет валюты: сервер (094) возьмёт валюту счёта.
+        // Непустая — должна совпасть с валютой счёта, иначе импорт
+        // отклоняется целиком (синонимы RUR/810/840 сервер нормализует).
         'currency': tx.currency,
         'type': tx.isCredit ? 'credit' : 'debit',
         'description': desc,
@@ -421,3 +424,11 @@ class LedgerRemoteDataSource {
     );
   }
 }
+
+/// Конец периода «по дату включительно»: 00:00 дня, следующего за [endDate],
+/// в той же зоне, что и [endDate]. Фильтр `lt` по нему захватывает последний
+/// день целиком (раньше `lte <полночь>` его отрезал). День + 1 через
+/// конструктор — корректно на переходе на летнее время.
+DateTime _nextDayStart(DateTime endDate) => endDate.isUtc
+    ? DateTime.utc(endDate.year, endDate.month, endDate.day + 1)
+    : DateTime(endDate.year, endDate.month, endDate.day + 1);

@@ -1,0 +1,105 @@
+name: Web build
+
+# Flutter web без Google CDN (INF-01, A11): CanvasKit, шрифты и запасной
+# шрифт движка — с нашего origin; без service worker Flutter; версия в
+# version.json + баннер «Обновить». Результат — артефакт web.zip для
+# выкладки в /srv/ethno/web на origin (docs/deploy/README.md, «Выкладка веба»).
+#
+# Secrets (как в release.yml): DART_DEFINES — строка флагов, например
+#   --dart-define=SUPABASE_URL=same-origin --dart-define=SUPABASE_ANON_KEY=<ANON_KEY>
+# Для web SUPABASE_URL=same-origin: адрес сервера = адрес страницы
+# (app.<домен> и ru.<домен> обслуживаются одной сборкой).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'lib/**'
+      - 'web/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'deploy/web/**'
+      - '.github/workflows/web.yml'
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'deploy/web/**'
+      - 'lib/main.dart'
+      - 'lib/presentation/splash/**'
+      - 'lib/core/supabase/**'
+      - '.github/workflows/web.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter (pinned)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.38.7'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build web (no Google CDN, no Flutter service worker)
+        env:
+          DART_DEFINES: ${{ secrets.DART_DEFINES }}
+        run: |
+          set -euo pipefail
+          DEFINES="${DART_DEFINES:-}"
+          # Для PR из форков секретов нет: сборка-проверка без ключа.
+          if [ -z "$DEFINES" ]; then
+            DEFINES="--dart-define=SUPABASE_URL=same-origin --dart-define=SUPABASE_ANON_KEY=ci-build-check"
+          fi
+          # shellcheck disable=SC2086
+          flutter build web --release \
+            --no-web-resources-cdn \
+            --pwa-strategy=none \
+            --csp \
+            --build-number=${{ github.run_number }} \
+            $DEFINES
+
+      - name: Post-build (version, canvaskit/<rev>, kill-switch SW, no gstatic)
+        run: bash deploy/web/postbuild.sh build/web "${GITHUB_SHA::12}-${{ github.run_number }}"
+
+      - name: Verify no external CDN references
+        run: |
+          set -euo pipefail
+          if grep -rIlE 'gstatic\.com|googleapis\.com|fonts\.google\.com|unpkg\.com|jsdelivr' build/web --exclude='*.map'; then
+            echo "::error::В сборке остались ссылки на внешние CDN"; exit 1
+          fi
+          test -f build/web/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2
+          test -f build/web/assets/assets/google_fonts/Inter-Regular.ttf
+          ls build/web/canvaskit/
+          cat build/web/version.json
+
+      - name: Package
+        run: |
+          cd build/web
+          zip -qr ../../web.zip .
+          cd ../..
+          ls -lh web.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: web.zip
+          retention-days: 30
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: web.zip

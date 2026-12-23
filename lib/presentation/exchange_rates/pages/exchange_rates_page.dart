@@ -5,6 +5,9 @@ import 'package:ethnocount/core/constants/app_spacing.dart';
 import 'package:ethnocount/core/utils/currency_utils.dart';
 import 'package:ethnocount/domain/entities/exchange_rate.dart';
 import 'package:ethnocount/presentation/exchange_rates/bloc/exchange_rate_bloc.dart';
+import 'package:ethnocount/presentation/exchange_rates/widgets/set_rate_form.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit_style.dart';
+import 'package:ethnocount/core/money/money.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
 class ExchangeRatesPage extends StatefulWidget {
@@ -100,88 +103,30 @@ class _ExchangeRatesPageState extends State<ExchangeRatesPage> {
   }
 
   void _showSetRateDialog(BuildContext context, List<String> currencies) {
-    final formKey = GlobalKey<FormState>();
-    String? from;
-    String? to;
-    final rateController = TextEditingController();
-
-    final defaultCurrencies = currencies.isNotEmpty
-        ? currencies
-        : ['USD', 'USDT', 'RUB', 'UZS', 'KGS', 'TRY', 'KZT', 'TJS', 'CNY', 'AED'];
-
-    showDialog(
+    showSetRateForm(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Установить курс'),
-        content: Form(
-          key: formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<String>(
-                decoration: const InputDecoration(labelText: 'Из валюты'),
-                items: defaultCurrencies
-                    .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                    .toList(),
-                onChanged: (v) => from = v,
-                validator: (v) => v == null ? 'Выберите валюту' : null,
-              ),
-              const SizedBox(height: AppSpacing.md),
-              DropdownButtonFormField<String>(
-                decoration: const InputDecoration(labelText: 'В валюту'),
-                items: defaultCurrencies
-                    .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                    .toList(),
-                onChanged: (v) => to = v,
-                validator: (v) {
-                  if (v == null) return 'Выберите валюту';
-                  if (v == from) return 'Должна отличаться от исходной';
-                  return null;
-                },
-              ),
-              const SizedBox(height: AppSpacing.md),
-              TextFormField(
-                controller: rateController,
-                decoration: const InputDecoration(
-                  labelText: 'Курс',
-                  hintText: '0.0000',
-                ),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                validator: (v) {
-                  if (v == null || v.isEmpty) return 'Введите курс';
-                  final parsed = double.tryParse(v);
-                  if (parsed == null || parsed <= 0) return 'Курс должен быть > 0';
-                  return null;
-                },
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (formKey.currentState!.validate()) {
-                context.read<ExchangeRateBloc>().add(
-                      ExchangeRateSetRequested(
-                        fromCurrency: from!,
-                        toCurrency: to!,
-                        rate: double.parse(rateController.text),
-                      ),
-                    );
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text('Установить'),
-          ),
-        ],
-      ),
+      currencies: currencies,
+      initialFrom: _filterFrom,
+      initialTo: _filterTo,
     );
   }
 }
+
+
+/// Котировка записи в нотации проекта: «1 USD = 12 780 UZS» вместо
+/// «0.0001» для направления UZS → USD.
+Rate? _quoteOf(ExchangeRate r) {
+  if (r.rate <= 0) return null;
+  try {
+    return Rate.fromMultiplierDouble(from: r.fromCurrency, to: r.toCurrency, multiplier: r.rate);
+  } on ArgumentError {
+    return null;
+  }
+}
+
+/// Множитель записи «как в базе» — для сверки с журналом.
+String _multiplierText(ExchangeRate r) =>
+    '${r.fromCurrency} → ${r.toCurrency}: ${MoneyFormat.rate(Decimal.parse(r.rate.toString()))}';
 
 // ─── Filter Bar ───
 
@@ -350,11 +295,14 @@ class _CurrentRateCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Text(
-                  '${CurrencyUtils.flag(rate.fromCurrency)} → ${CurrencyUtils.flag(rate.toCurrency)}',
-                  style: const TextStyle(fontSize: 18),
-                ),
-                const SizedBox(width: AppSpacing.xs),
+                if (CurrencyUtils.pairFlags(rate.fromCurrency, rate.toCurrency)
+                    .isNotEmpty) ...[
+                  Text(
+                    CurrencyUtils.pairFlags(rate.fromCurrency, rate.toCurrency),
+                    style: const TextStyle(fontSize: 18),
+                  ),
+                  const SizedBox(width: AppSpacing.xs),
+                ],
                 Expanded(
                   child: Text(
                     '${rate.fromCurrency}/${rate.toCurrency}',
@@ -370,12 +318,20 @@ class _CurrentRateCard extends StatelessWidget {
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
               child: Text(
-                rate.rate.toStringAsFixed(4),
-                style: theme.textTheme.headlineSmall?.copyWith(
+                _quoteOf(rate)?.label ?? '—',
+                style: FormKitStyle.amount(
+                  context,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
                   color: theme.colorScheme.primary,
-                  fontWeight: FontWeight.bold,
                 ),
               ),
+            ),
+            const SizedBox(height: AppSpacing.xs),
+            Text(
+              _quoteOf(rate)?.inverseLabel ?? '',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: AppSpacing.xs),
             Text(
@@ -413,11 +369,14 @@ class _HistoryRateCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                '${CurrencyUtils.flag(rate.fromCurrency)} → ${CurrencyUtils.flag(rate.toCurrency)}',
-                style: const TextStyle(fontSize: 16),
-              ),
-              const SizedBox(width: 6),
+              if (CurrencyUtils.pairFlags(rate.fromCurrency, rate.toCurrency)
+                  .isNotEmpty) ...[
+                Text(
+                  CurrencyUtils.pairFlags(rate.fromCurrency, rate.toCurrency),
+                  style: const TextStyle(fontSize: 16),
+                ),
+                const SizedBox(width: 6),
+              ],
               Expanded(
                 child: Text(
                   '${rate.fromCurrency} / ${rate.toCurrency}',
@@ -426,22 +385,28 @@ class _HistoryRateCard extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              Text(
-                rate.rate.toStringAsFixed(4),
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.bold,
-                  color: theme.colorScheme.primary,
-                ),
-              ),
             ],
           ),
           const SizedBox(height: 6),
+          Text(
+            _quoteOf(rate)?.label ?? '—',
+            style: FormKitStyle.amount(
+              context,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              color: theme.colorScheme.primary,
+            ),
+          ),
+          const SizedBox(height: 4),
           Row(
             children: [
               Icon(AppIcons.swap_vert, size: 12, color: secondary),
               const SizedBox(width: 4),
-              Text('Обратный: ${rate.inverseRate.toStringAsFixed(4)}',
-                  style: TextStyle(fontSize: 11, color: secondary)),
+              Expanded(
+                child: Text(_multiplierText(rate),
+                    style: TextStyle(fontSize: 11, color: secondary),
+                    overflow: TextOverflow.ellipsis),
+              ),
             ],
           ),
           const SizedBox(height: 2),

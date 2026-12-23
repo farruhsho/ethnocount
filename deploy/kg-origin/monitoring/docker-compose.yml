@@ -1,0 +1,20 @@
+# Uptime Kuma — на origin (push-мониторы бэкапов) и на каждом RU-релее
+# (точка обзора из РФ). Интерфейс только на 127.0.0.1: доступ через
+# SSH-туннель `ssh -L 3001:127.0.0.1:3001 <сервер>`.
+services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:2.5.13
+    container_name: ethno-uptime-kuma
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - uptime-kuma:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  uptime-kuma:

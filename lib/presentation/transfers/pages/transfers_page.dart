@@ -36,11 +36,11 @@ import 'package:ethnocount/data/datasources/remote/transfer_remote_ds.dart';
 import 'package:ethnocount/data/datasources/remote/user_remote_ds.dart';
 import 'package:ethnocount/domain/entities/client.dart';
 import 'package:ethnocount/core/di/injection.dart';
-import 'package:ethnocount/presentation/transfers/widgets/accept_transfer_account_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/attach_transfer_to_partner_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/dispatch_courier_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/edit_transfer_dialog.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_filter_bar.dart';
+import 'package:ethnocount/presentation/transfers/widgets/transfer_money_actions.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_filter_chips.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_row_card.dart';
 import 'package:ethnocount/presentation/transfers/widgets/transfer_status_chip.dart';
@@ -994,62 +994,16 @@ class _TransfersPageState extends State<TransfersPage> {
     );
   }
 
+  /// Правка: адаптивная форма (страница / диалог / боковая панель),
+  /// закрывается только после успешного сохранения.
   void _showEditTransferDialog(BuildContext context, Transfer t) {
-    showDialog(
-      context: context,
-      builder: (ctx) => EditTransferDialog(
-        transfer: t,
-        onSaved: () => Navigator.of(ctx).pop(),
-      ),
-    );
+    EditTransferDialog.show(context, t);
   }
 
+  /// «Принять»: сводка, где «Получатель получит» — в валюте получения
+  /// (FK-04), затем confirm_transfer; без счёта зачисления — выбор счёта.
   Future<void> _handleConfirmTransfer(BuildContext context, Transfer t) async {
-    // Финтех: «Принять» (confirm_transfer) фиксирует комиссию и необратимо
-    // двигает статус created → toDelivery. На десктопе раньше это был один
-    // клик без подтверждения — добавляем явный confirm со сводкой.
-    final code = t.transactionCode?.isNotEmpty == true
-        ? t.transactionCode!
-        : t.id.substring(0, t.id.length.clamp(0, 8));
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Принять перевод?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Перевод $code'),
-            const SizedBox(height: 8),
-            Text('Сумма: ${t.amount.formatCurrencyNoDecimals()} ${t.currency}'),
-            Text('Получатель получит: '
-                '${t.receiverGetsAmount.formatCurrencyNoDecimals()} ${t.currency}'),
-            const SizedBox(height: 8),
-            const Text(
-              'Будет зафиксирована комиссия, статус сменится на «В доставку». '
-              'Действие необратимо.',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Принять'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted) return;
-    if (t.toAccountId.isNotEmpty) {
-      context.read<TransferBloc>().add(TransferConfirmRequested(t.id));
-      return;
-    }
-    showAcceptTransferAccountDialog(context, t);
+    await TransferMoneyActions.accept(context, t);
   }
 
   /// Открепление перевода от партнёра. RPC detach_transfer_from_partner
@@ -1197,42 +1151,23 @@ class _TransfersPageState extends State<TransfersPage> {
                   showDispatchCourierDialog(context, t);
                 },
                 onIssueAll: () async {
-                  // Полная выдача теперь идёт через тот же диалог, что и
-                  // частичная — иначе оператор не выбирает счёт, и RPC
-                  // выдачи списывает с дефолтного to_account_id (карта/
-                  // касса не различимы). Сумма автоподставляется = весь
-                  // остаток, оператор может поправить или выбрать счёт.
-                  final result = await _showPartialIssueDialog(
-                    innerCtx,
+                  // «Выдать всё» — тот же диалог выдачи с подставленным остатком:
+                  // кассир обязательно выбирает счёт (касса/карта), сумма — точная.
+                  final done = await TransferMoneyActions.issue(
+                    context,
                     t,
-                    payoutAccounts: branchAccounts[t.toBranchId] ?? const [],
+                    payoutAccounts: branchAccounts[t.toBranchId],
                     presetFullRemaining: true,
                   );
-                  if (result != null && context.mounted) {
-                    Navigator.of(innerCtx).pop();
-                    context.read<TransferBloc>().add(TransferIssuePartialRequested(
-                          transferId: t.id,
-                          amount: result.amount,
-                          note: result.note,
-                          fromAccountId: result.fromAccountId,
-                        ));
-                  }
+                  if (done && innerCtx.mounted) Navigator.of(innerCtx).pop();
                 },
                 onIssuePartial: () async {
-                  final result = await _showPartialIssueDialog(
-                    innerCtx,
+                  final done = await TransferMoneyActions.issue(
+                    context,
                     t,
-                    payoutAccounts: branchAccounts[t.toBranchId] ?? const [],
+                    payoutAccounts: branchAccounts[t.toBranchId],
                   );
-                  if (result != null && context.mounted) {
-                    Navigator.of(innerCtx).pop();
-                    context.read<TransferBloc>().add(TransferIssuePartialRequested(
-                          transferId: t.id,
-                          amount: result.amount,
-                          note: result.note,
-                          fromAccountId: result.fromAccountId,
-                        ));
-                  }
+                  if (done && innerCtx.mounted) Navigator.of(innerCtx).pop();
                 },
                 onClose: () => Navigator.of(innerCtx).pop(),
                 onDownloadInvoice: () => _handleDownloadInvoice(
@@ -1302,40 +1237,23 @@ class _TransfersPageState extends State<TransfersPage> {
             showDispatchCourierDialog(context, t);
           },
           onIssueAll: () async {
-            // см. комментарий выше — теперь все «выдать всё/остаток» идут
-            // через тот же диалог, чтобы кассир обязательно выбрал счёт
-            // (карта или наличные), и RPC корректно списал баланс.
-            final result = await _showPartialIssueDialog(
-              ctx,
+            // «Выдать всё» — тот же диалог выдачи с подставленным остатком:
+            // кассир обязательно выбирает счёт (касса/карта), сумма — точная.
+            final done = await TransferMoneyActions.issue(
+              context,
               t,
-              payoutAccounts: branchAccounts[t.toBranchId] ?? const [],
+              payoutAccounts: branchAccounts[t.toBranchId],
               presetFullRemaining: true,
             );
-            if (result != null && context.mounted) {
-              Navigator.of(ctx).pop();
-              context.read<TransferBloc>().add(TransferIssuePartialRequested(
-                    transferId: t.id,
-                    amount: result.amount,
-                    note: result.note,
-                    fromAccountId: result.fromAccountId,
-                  ));
-            }
+            if (done && ctx.mounted) Navigator.of(ctx).pop();
           },
           onIssuePartial: () async {
-            final result = await _showPartialIssueDialog(
-              ctx,
+            final done = await TransferMoneyActions.issue(
+              context,
               t,
-              payoutAccounts: branchAccounts[t.toBranchId] ?? const [],
+              payoutAccounts: branchAccounts[t.toBranchId],
             );
-            if (result != null && context.mounted) {
-              Navigator.of(ctx).pop();
-              context.read<TransferBloc>().add(TransferIssuePartialRequested(
-                    transferId: t.id,
-                    amount: result.amount,
-                    note: result.note,
-                    fromAccountId: result.fromAccountId,
-                  ));
-            }
+            if (done && ctx.mounted) Navigator.of(ctx).pop();
           },
           onClose: () => Navigator.of(ctx).pop(),
           onDownloadInvoice: () => _handleDownloadInvoice(
@@ -1371,191 +1289,20 @@ class _TransfersPageState extends State<TransfersPage> {
     );
   }
 
-  /// F12: подтверждение и отмена (delete_transfer) ошибочно созданного
-  /// перевода. Права энфорсит RPC 070 (accountant — свой created своего
-  /// филиала; creator/director — любой). Партнёрские сюда не попадают —
-  /// кнопка скрыта для isPartnerTransfer.
+  /// F12: отмена ошибочно созданного перевода (delete_transfer):
+  /// обязательная причина → сводка «что вернётся» → подтверждение. Права
+  /// энфорсит RPC (accountant — свой created своего филиала; creator/
+  /// director — любой). Партнёрские сюда не попадают.
   Future<void> _confirmAndCancelTransfer(BuildContext context, Transfer t) async {
-    final messenger = ScaffoldMessenger.of(context);
-    final reasonCtrl = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            const Icon(AppIcons.warning_amber, color: AppColors.error, size: 22),
-            const SizedBox(width: 8),
-            Expanded(child: Text('Отменить перевод ${t.transactionCode ?? ''}?'.trim())),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Что произойдёт:\n'
-              '• Деньги вернутся на счёт-источник\n'
-              '• Комиссия (если списана на отдельный счёт) откатится\n'
-              '• Перевод исчезнет из списка\n'
-              '• Снимок останется в deleted_transfers для аудита',
-              style: TextStyle(fontSize: 12),
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Причина (опционально)',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-              maxLines: 2,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Назад')),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-            onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(AppIcons.delete_forever, size: 18),
-            label: const Text('Отменить перевод'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      final params = <String, dynamic>{'p_transfer_id': t.id};
-      if (reasonCtrl.text.trim().isNotEmpty) params['p_reason'] = reasonCtrl.text.trim();
-      await Supabase.instance.client.rpc('delete_transfer', params: params);
-      if (!messenger.mounted) return;
-      messenger.showSnackBar(SnackBar(
-        content: Text('Перевод ${t.transactionCode ?? ''} отменён'.trim()),
-        backgroundColor: Colors.green.shade700,
-      ));
-    } catch (e) {
-      final s = e.toString();
-      final msg = s.contains('Бухгалтер может') || s.contains('42501')
-          ? 'Отменить может только автор своего филиала или Director/Creator.'
-          : (s.contains('PGRST') || s.contains('42883'))
-              ? 'RPC delete_transfer не найден. Примените миграцию 070.'
-              : 'Не удалось отменить: $s';
-      if (!messenger.mounted) return;
-      messenger.showSnackBar(SnackBar(content: Text(msg), backgroundColor: AppColors.error));
-    }
+    final ok = await TransferMoneyActions.cancelCreated(context, t);
+    if (ok && mounted) _loadTransfers();
   }
 
-  /// F13: подтверждение и откат ВЫДАННОГО обычного перевода
-  /// (reverse_delivered_transfer, 078). Только creator/director; кнопка
-  /// скрыта для партнёрских и не-delivered.
+  /// F13: откат ВЫДАННОГО обычного перевода (reverse_delivered_transfer):
+  /// только creator/director; причина обязательна.
   Future<void> _confirmAndReverseDelivered(BuildContext context, Transfer t) async {
-    final messenger = ScaffoldMessenger.of(context);
-    final reasonCtrl = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            const Icon(AppIcons.warning_amber, color: AppColors.error, size: 22),
-            const SizedBox(width: 8),
-            Expanded(child: Text('Откатить выдачу ${t.transactionCode ?? ''}?'.trim())),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Перевод уже выдан. Откат сторнирует проводки выдачи и вернёт '
-              'перевод в работу.\n\n'
-              'Действие необратимо и фиксируется в аудите. Выполняйте только '
-              'при реальной ошибке выдачи.',
-              style: TextStyle(fontSize: 12),
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Причина',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-              maxLines: 2,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Назад')),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-            onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(AppIcons.history, size: 18),
-            label: const Text('Откатить выдачу'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      final params = <String, dynamic>{'p_transfer_id': t.id};
-      if (reasonCtrl.text.trim().isNotEmpty) params['p_reason'] = reasonCtrl.text.trim();
-      await Supabase.instance.client.rpc('reverse_delivered_transfer', params: params);
-      if (!messenger.mounted) return;
-      messenger.showSnackBar(SnackBar(
-        content: Text('Выдача ${t.transactionCode ?? ''} откачена'.trim()),
-        backgroundColor: Colors.green.shade700,
-      ));
-    } catch (e) {
-      final s = e.toString();
-      final msg = (s.contains('PGRST') || s.contains('42883'))
-          ? 'RPC reverse_delivered_transfer не найден. Примените миграцию 078.'
-          : (s.contains('creator') || s.contains('director') || s.contains('42501'))
-              ? 'Откат доступен только Director/Creator.'
-              : 'Не удалось откатить: $s';
-      if (!messenger.mounted) return;
-      messenger.showSnackBar(SnackBar(content: Text(msg), backgroundColor: AppColors.error));
-    }
-  }
-
-  Future<_PartialIssueResult?> _showPartialIssueDialog(
-    BuildContext sheetContext,
-    Transfer t, {
-    List<BranchAccount> payoutAccounts = const [],
-    bool presetFullRemaining = false,
-  }) async {
-    final repo = sl<TransferRepository>();
-    // Refresh transfer just before showing the dialog so the remaining
-    // amount reflects any tranches issued by other users since this list
-    // was fetched.
-    final fresh = await repo.getTransfer(t.id);
-    final actual = fresh.fold((_) => t, (loaded) => loaded);
-    if (!mounted) return null;
-    if (!sheetContext.mounted) return null;
-    final cur = actual.toCurrency ?? actual.currency;
-    final remaining = actual.remainingToIssue;
-    if (remaining <= 0) {
-      ScaffoldMessenger.of(sheetContext).showSnackBar(
-        const SnackBar(content: Text('Нет остатка к выдаче.')),
-      );
-      return null;
-    }
-    // Берём актуальные балансы из дашборд-стрима — они синхронны с realtime
-    // обновлениями `account_balances` (см. DashboardBloc).
-    final balances = context.read<DashboardBloc>().state.accountBalances;
-    return showDialog<_PartialIssueResult>(
-      context: sheetContext,
-      barrierDismissible: false,
-      builder: (_) => _PartialIssueDialog(
-        transactionCode: actual.transactionCode ?? actual.id.substring(0, 8),
-        remaining: remaining,
-        currency: cur,
-        alreadyIssued: actual.issuedAmount,
-        totalAmount: actual.convertedAmount,
-        payoutAccounts: payoutAccounts,
-        balances: balances,
-        presetFullRemaining: presetFullRemaining,
-      ),
-    );
+    final ok = await TransferMoneyActions.reverseDelivered(context, t);
+    if (ok && mounted) _loadTransfers();
   }
 
   Future<void> _handleDownloadInvoice(
@@ -2404,7 +2151,7 @@ class _StatusHeader extends StatelessWidget {
                       ),
                       if (t.spreadProfit != null && t.spreadProfit! > 0.005) ...[
                         const SizedBox(width: 6),
-                        Icon(Icons.trending_up,
+                        Icon(AppIcons.trending_up,
                             size: 11, color: Colors.green.shade700),
                         const SizedBox(width: 2),
                         Text(
@@ -3400,619 +3147,6 @@ class _CardPayoutProgress extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// Result of a partial-issue dialog: the amount entered and an optional note.
-class _PartialIssueResult {
-  final double amount;
-  final String? note;
-  final String? fromAccountId;
-  const _PartialIssueResult(this.amount, this.note, this.fromAccountId);
-}
-
-class _PartialIssueDialog extends StatefulWidget {
-  const _PartialIssueDialog({
-    required this.transactionCode,
-    required this.remaining,
-    required this.currency,
-    required this.alreadyIssued,
-    required this.totalAmount,
-    this.payoutAccounts = const [],
-    this.balances = const {},
-    this.presetFullRemaining = false,
-  });
-
-  final String transactionCode;
-  final double remaining;
-  final String currency;
-  final double alreadyIssued;
-  final double totalAmount;
-
-  /// Счета получающего филиала, из которых можно выдать (карта/наличные).
-  final List<BranchAccount> payoutAccounts;
-
-  /// Балансы по `account_id` для подсказки оператору, хватит ли денег
-  /// в кассе/на карте на выдачу. Передаётся из `DashboardBloc.state.
-  /// accountBalances`. Если карта пуста — баланс просто не показывается.
-  final Map<String, double> balances;
-
-  /// Если true — поле «сумма выдачи» автозаполняется остатком (для кейса
-  /// «Выдать всё/остаток» из карточки перевода). Оператор всё ещё может
-  /// поправить значение или выбрать другой счёт.
-  final bool presetFullRemaining;
-
-  @override
-  State<_PartialIssueDialog> createState() => _PartialIssueDialogState();
-}
-
-class _PartialIssueDialogState extends State<_PartialIssueDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _amountCtrl = TextEditingController();
-  final _noteCtrl = TextEditingController();
-  bool _submitting = false;
-  String? _accountId;
-
-  @override
-  void initState() {
-    super.initState();
-    // Преселект: первый счёт нужной валюты с положительным балансом,
-    // иначе первый счёт нужной валюты, иначе первый из списка.
-    final list = widget.payoutAccounts;
-    if (list.isNotEmpty) {
-      final match = list.where((a) => a.currency == widget.currency).toList();
-      BranchAccount picked;
-      if (match.isNotEmpty) {
-        // Среди подходящих по валюте — отдаём предпочтение тому, на котором
-        // достаточно денег (баланс ≥ суммы к выдаче), иначе первому.
-        final solvent = match.firstWhere(
-          (a) => (widget.balances[a.id] ?? 0) >= widget.remaining,
-          orElse: () => match.first,
-        );
-        picked = solvent;
-      } else {
-        picked = list.first;
-      }
-      _accountId = picked.id;
-    }
-    if (widget.presetFullRemaining) {
-      _amountCtrl.text = widget.remaining.toStringAsFixed(2);
-    }
-  }
-
-  void _quickAmount(double v) {
-    _amountCtrl.text = v.toStringAsFixed(2);
-    _formKey.currentState?.validate();
-  }
-
-  @override
-  void dispose() {
-    _amountCtrl.dispose();
-    _noteCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final cur = widget.currency;
-    final remaining = widget.remaining;
-
-    return AlertDialog(
-      title: Row(
-        children: [
-          const Icon(AppIcons.payments, color: Colors.teal),
-          const SizedBox(width: 8),
-          Expanded(child: Text('Выдача ${widget.transactionCode}')),
-        ],
-      ),
-      content: Form(
-        key: _formKey,
-        child: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: Colors.teal.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('Сумма перевода: ${widget.totalAmount.formatCurrencyNoDecimals()} $cur',
-                        style: const TextStyle(fontSize: 12)),
-                    Text('Уже выдано: ${widget.alreadyIssued.formatCurrencyNoDecimals()} $cur',
-                        style: const TextStyle(fontSize: 12)),
-                    Text(
-                      'К выдаче: ${remaining.formatCurrencyNoDecimals()} $cur',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.teal,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              TextFormField(
-                controller: _amountCtrl,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: InputDecoration(
-                  labelText: 'Сумма выдачи *',
-                  border: const OutlineInputBorder(),
-                  suffixText: cur,
-                ),
-                onChanged: (_) => setState(() {}),
-                validator: (v) {
-                  if (v == null || v.trim().isEmpty) return 'Введите сумму';
-                  final parsed = double.tryParse(v.replaceAll(',', '.').trim());
-                  if (parsed == null) return 'Некорректная сумма';
-                  if (parsed <= 0) return 'Сумма должна быть больше нуля';
-                  if (parsed > remaining + 1e-6) {
-                    return 'Не больше ${remaining.formatCurrencyNoDecimals()} $cur';
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  _QuickChip(
-                    label: '25%',
-                    onTap: () => _quickAmount(remaining * 0.25),
-                  ),
-                  _QuickChip(
-                    label: '50%',
-                    onTap: () => _quickAmount(remaining * 0.5),
-                  ),
-                  _QuickChip(
-                    label: '75%',
-                    onTap: () => _quickAmount(remaining * 0.75),
-                  ),
-                  _QuickChip(
-                    label: 'Весь остаток',
-                    primary: true,
-                    onTap: () => _quickAmount(remaining),
-                  ),
-                ],
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              if (widget.payoutAccounts.isNotEmpty) ...[
-                _PayoutAccountPicker(
-                  accounts: widget.payoutAccounts,
-                  balances: widget.balances,
-                  expectedCurrency: widget.currency,
-                  amount: double.tryParse(
-                          _amountCtrl.text.replaceAll(',', '.').trim()) ??
-                      0,
-                  selectedId: _accountId,
-                  onChanged: _submitting
-                      ? null
-                      : (v) => setState(() => _accountId = v),
-                ),
-                const SizedBox(height: AppSpacing.sm),
-              ],
-              TextFormField(
-                controller: _noteCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Комментарий (необязательно)',
-                  border: OutlineInputBorder(),
-                  hintText: 'Например: первая часть, наличными',
-                ),
-                maxLines: 2,
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed:
-              _submitting ? null : () => Navigator.of(context).pop(null),
-          child: const Text('Отмена'),
-        ),
-        FilledButton.icon(
-          onPressed: _submitting
-              ? null
-              : () {
-                  if (!_formKey.currentState!.validate()) return;
-                  // Account picker не FormField — валидируем явно. Если
-                  // в payoutAccounts вообще ничего нет, RPC сам ругнётся,
-                  // но для UX это редкий кейс (значит у филиала вообще нет
-                  // счетов в нужной валюте — нужно сначала их создать).
-                  if (widget.payoutAccounts.isNotEmpty &&
-                      (_accountId == null || _accountId!.isEmpty)) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                            'Выберите счёт, с которого выдаёте (карта или касса)'),
-                        behavior: SnackBarBehavior.floating,
-                      ),
-                    );
-                    return;
-                  }
-                  setState(() => _submitting = true);
-                  final amount = double.parse(
-                      _amountCtrl.text.replaceAll(',', '.').trim());
-                  final note = _noteCtrl.text.trim();
-                  Navigator.of(context).pop(_PartialIssueResult(
-                    amount,
-                    note.isEmpty ? null : note,
-                    _accountId,
-                  ));
-                },
-          style: FilledButton.styleFrom(backgroundColor: Colors.teal),
-          icon: const Icon(AppIcons.check, size: 18),
-          label: const Text('Выдать'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Профессиональный picker счёта-источника при выдаче перевода.
-///
-/// Зачем не Dropdown: оператор-кассир должен с одного взгляда видеть тип
-/// счёта (наличные/карта/резерв), его валюту и текущий баланс — иначе
-/// он легко выберет, например, валютную карту вместо рублёвой кассы и
-/// получит ошибку валюты, или попробует выдать там, где денег нет.
-///
-/// Поведение:
-///  * Подсвечивает выбранный счёт.
-///  * Метит красным «недостаточно средств», если введённая сумма больше
-///    баланса (если баланс известен — `Map<accountId, balance>`).
-///  * Метит серым счета не той валюты — их трогать нельзя, RPC отклонит.
-///  * Полностью клавиатурно-доступен (RadioListTile внутри).
-class _PayoutAccountPicker extends StatelessWidget {
-  const _PayoutAccountPicker({
-    required this.accounts,
-    required this.balances,
-    required this.expectedCurrency,
-    required this.amount,
-    required this.selectedId,
-    required this.onChanged,
-  });
-
-  final List<BranchAccount> accounts;
-  final Map<String, double> balances;
-  final String expectedCurrency;
-  final double amount;
-  final String? selectedId;
-  final ValueChanged<String?>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    // Сортируем: сначала своя валюта, потом наличные/карта/резерв/транзит,
-    // чтобы кассир сразу увидел подходящие варианты.
-    final sorted = [...accounts]..sort((a, b) {
-        int curRank(BranchAccount x) => x.currency == expectedCurrency ? 0 : 1;
-        int typeRank(BranchAccount x) {
-          switch (x.type) {
-            case AccountType.cash:
-              return 0;
-            case AccountType.card:
-              return 1;
-            case AccountType.reserve:
-              return 2;
-            case AccountType.transit:
-              return 3;
-          }
-        }
-        final byCur = curRank(a).compareTo(curRank(b));
-        if (byCur != 0) return byCur;
-        final byType = typeRank(a).compareTo(typeRank(b));
-        if (byType != 0) return byType;
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 4),
-          child: Text(
-            'Откуда выдаём *',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 260),
-          child: SingleChildScrollView(
-            child: Column(
-              children: [
-                for (final a in sorted)
-                  _PayoutAccountTile(
-                    account: a,
-                    balance: balances[a.id],
-                    expectedCurrency: expectedCurrency,
-                    amount: amount,
-                    selected: a.id == selectedId,
-                    onTap: onChanged == null
-                        ? null
-                        : () => onChanged!(a.id),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        if (selectedId == null || selectedId!.isEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 4, left: 4),
-            child: Text(
-              'Выберите счёт',
-              style: TextStyle(fontSize: 11, color: scheme.error),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _PayoutAccountTile extends StatelessWidget {
-  const _PayoutAccountTile({
-    required this.account,
-    required this.balance,
-    required this.expectedCurrency,
-    required this.amount,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final BranchAccount account;
-  final double? balance;
-  final String expectedCurrency;
-  final double amount;
-  final bool selected;
-  final VoidCallback? onTap;
-
-  IconData get _typeIcon {
-    switch (account.type) {
-      case AccountType.cash:
-        return AppIcons.payments;
-      case AccountType.card:
-        return AppIcons.credit_card;
-      case AccountType.reserve:
-        return AppIcons.lock_outline;
-      case AccountType.transit:
-        return AppIcons.local_shipping;
-    }
-  }
-
-  Color _typeColor(BuildContext context) {
-    switch (account.type) {
-      case AccountType.cash:
-        return Colors.green;
-      case AccountType.card:
-        return Colors.blue;
-      case AccountType.reserve:
-        return Colors.orange;
-      case AccountType.transit:
-        return Colors.purple;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final wrongCurrency = account.currency != expectedCurrency;
-    final lowBalance = balance != null && amount > 0 && balance! < amount;
-    final disabled = wrongCurrency || onTap == null;
-    final tint = _typeColor(context);
-
-    final cardLabel = account.cardLast4 != null && account.cardLast4!.isNotEmpty
-        ? '•••${account.cardLast4}'
-        : null;
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        color: selected
-            ? tint.withValues(alpha: 0.10)
-            : (disabled
-                ? scheme.surfaceContainerHighest.withValues(alpha: 0.4)
-                : scheme.surfaceContainerHighest.withValues(alpha: 0.2)),
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: disabled ? null : onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: selected
-                    ? tint
-                    : scheme.outline.withValues(alpha: 0.20),
-                width: selected ? 1.4 : 0.6,
-              ),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(
-                    color: tint.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(_typeIcon, size: 18, color: tint),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              account.name,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: disabled
-                                    ? scheme.onSurfaceVariant
-                                    : scheme.onSurface,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 1),
-                            decoration: BoxDecoration(
-                              color: tint.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              account.type.displayName,
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.4,
-                                color: tint,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 2,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            account.currency,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontFamily: 'JetBrains Mono',
-                              fontWeight: FontWeight.w700,
-                              color: wrongCurrency
-                                  ? scheme.error
-                                  : scheme.onSurfaceVariant,
-                            ),
-                          ),
-                          if (cardLabel != null)
-                            Text(
-                              cardLabel,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontFamily: 'JetBrains Mono',
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          if (balance != null)
-                            Text(
-                              'Баланс: ${balance!.formatCurrencyNoDecimals()}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontFamily: 'JetBrains Mono',
-                                color: lowBalance
-                                    ? scheme.error
-                                    : scheme.onSurfaceVariant,
-                                fontWeight: lowBalance
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                          if (wrongCurrency)
-                            Text(
-                              'не та валюта',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: scheme.error,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          if (lowBalance && !wrongCurrency)
-                            Text(
-                              'недостаточно',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: scheme.error,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                IgnorePointer(
-                  ignoring: disabled,
-                  child: RadioGroup<bool>(
-                    groupValue: selected ? true : null,
-                    onChanged: (_) => onTap?.call(),
-                    child: const Radio<bool>(
-                      value: true,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _QuickChip extends StatelessWidget {
-  const _QuickChip({
-    required this.label,
-    required this.onTap,
-    this.primary = false,
-  });
-  final String label;
-  final VoidCallback onTap;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: primary
-              ? Colors.teal.withValues(alpha: 0.15)
-              : Colors.grey.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(
-            color: primary ? Colors.teal : Colors.transparent,
-            width: 0.6,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: primary ? Colors.teal : null,
-          ),
-        ),
-      ),
     );
   }
 }

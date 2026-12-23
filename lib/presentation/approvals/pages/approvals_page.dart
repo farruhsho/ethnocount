@@ -9,6 +9,8 @@ import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/core/extensions/context_x.dart';
 import 'package:ethnocount/domain/entities/approval_request.dart';
 import 'package:ethnocount/presentation/approvals/bloc/approval_bloc.dart';
+import 'package:ethnocount/presentation/approvals/widgets/reason_confirm_dialog.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 import 'package:ethnocount/presentation/common/widgets/empty_state.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
@@ -121,7 +123,10 @@ class _ApprovalsViewState extends State<_ApprovalsView>
           context.showSuccessSnackBar(state.successMessage!);
         }
         if (state.errorMessage != null) {
-          context.showSnackBar(state.errorMessage!, isError: true);
+          context.showSnackBar(
+            humanizeError(state.errorMessage),
+            isError: true,
+          );
         }
       },
       child: Scaffold(
@@ -641,12 +646,25 @@ class _ApprovalCard extends StatelessWidget {
         );
   }
 
+  /// Отклонение — с обязательной причиной (F6): инициатор должен понять,
+  /// что исправить, а текст попадает в журнал согласований.
   Future<void> _confirmReject(BuildContext context) async {
-    final note = await _askNote(
+    final note = await showReasonConfirmDialog(
       context,
       title: 'Отклонить заявку?',
-      action: 'Отклонить',
-      isDestructive: true,
+      message: '${item.action.label}: операция не будет выполнена.',
+      confirmLabel: 'Отклонить',
+      confirmIcon: AppIcons.close,
+      destructive: true,
+      icon: AppIcons.block,
+      reasonLabel: 'Причина отклонения',
+      reasonHint: 'Что увидит инициатор: что не так и что исправить',
+      quickReasons: const [
+        'Нет подтверждающих документов',
+        'Неверная сумма',
+        'Дубль заявки',
+        'Нужно уточнить у клиента',
+      ],
     );
     if (note == null || !context.mounted) return;
     context.read<ApprovalBloc>().add(
@@ -821,7 +839,7 @@ class _DiffBlock extends StatelessWidget {
                     strike: true,
                   ),
                   Icon(
-                    Icons.arrow_forward,
+                    AppIcons.arrow_forward,
                     size: 12,
                     color: scheme.onSurfaceVariant,
                   ),

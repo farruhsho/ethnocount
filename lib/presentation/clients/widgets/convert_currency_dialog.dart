@@ -1,19 +1,25 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:ethnocount/core/constants/app_colors.dart';
+
 import 'package:ethnocount/core/constants/app_spacing.dart';
-import 'package:ethnocount/core/extensions/context_x.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
-import 'package:ethnocount/core/utils/currency_utils.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
+import 'package:ethnocount/core/icons/app_icons.dart';
 import 'package:ethnocount/domain/entities/client.dart';
 import 'package:ethnocount/presentation/clients/bloc/client_bloc.dart';
+import 'package:ethnocount/presentation/clients/widgets/client_money_op_form.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit_style.dart';
+import 'package:ethnocount/presentation/exchange_rates/reference_rates.dart';
 
-import 'package:ethnocount/core/icons/app_icons.dart';
-/// Открывает bottom-sheet (mobile) или диалог (desktop) для конвертации
-/// валют клиента. Принимает текущий [client], [balance] и валюту, с которой
-/// пользователь начал операцию ([initialFrom]). Курс — «1 from = X to».
+/// Конвертация между кошельками клиента (F11).
+///
+/// Курс вводится в единой нотации проекта «1 USD = [ ] UZS» (`RateField`)
+/// независимо от направления операции — ввести «12 780» в сторону UZS → USD
+/// больше нельзя «не туда». Курс предзаполняется из справочника, отклонение
+/// больше 5% требует галочки «Курс подтверждаю». Перед проведением —
+/// сводка «спишем / зачислим / кошельки после»; окно закрывается только
+/// после ответа сервера.
 Future<void> showConvertCurrencyDialog({
   required BuildContext context,
   required Client client,
@@ -21,62 +27,26 @@ Future<void> showConvertCurrencyDialog({
   required String initialFrom,
 }) async {
   if (balance == null) return;
-  final size = MediaQuery.of(context).size;
-  final isCompact = size.width < 600;
-
-  // Захватываем ClientBloc в контексте вызова: showDialog/showModalBottomSheet
-  // создают route поверх корневого Navigator, чей контекст НЕ под нашим
-  // BlocProvider<ClientBloc> (он живёт только в ClientsPage). Без этого —
-  // ProviderNotFoundException при первом же context.read<ClientBloc>().
+  // Блок живёт под маршрутом страницы, форма — в корневом навигаторе.
   final bloc = context.read<ClientBloc>();
-
-  Widget wrap(Widget child) =>
-      BlocProvider<ClientBloc>.value(value: bloc, child: child);
-
-  final body = _ConvertCurrencyBody(
-    client: client,
-    balance: balance,
-    initialFrom: initialFrom,
+  await showAppForm<bool>(
+    context: context,
+    title: 'Конвертация валюты',
+    subtitle: client.name,
+    size: AppFormSize.small,
+    builder: (_) => BlocProvider<ClientBloc>.value(
+      value: bloc,
+      child: _ConvertCurrencyForm(
+        client: client,
+        balance: balance,
+        initialFrom: initialFrom,
+      ),
+    ),
   );
-
-  if (isCompact) {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => wrap(
-        Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(ctx).viewInsets.bottom,
-          ),
-          child: body,
-        ),
-      ),
-    );
-  } else {
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => wrap(
-        Dialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppSpacing.radiusLg),
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: body,
-          ),
-        ),
-      ),
-    );
-  }
 }
 
-class _ConvertCurrencyBody extends StatefulWidget {
-  const _ConvertCurrencyBody({
+class _ConvertCurrencyForm extends StatefulWidget {
+  const _ConvertCurrencyForm({
     required this.client,
     required this.balance,
     required this.initialFrom,
@@ -87,492 +57,375 @@ class _ConvertCurrencyBody extends StatefulWidget {
   final String initialFrom;
 
   @override
-  State<_ConvertCurrencyBody> createState() => _ConvertCurrencyBodyState();
+  State<_ConvertCurrencyForm> createState() => _ConvertCurrencyFormState();
 }
 
-class _ConvertCurrencyBodyState extends State<_ConvertCurrencyBody> {
+class _ConvertCurrencyFormState extends State<_ConvertCurrencyForm> {
+  final _formKey = GlobalKey<FormState>();
+  final _amount = MoneyEditingController();
+  final _rateCtrl = TextEditingController();
+  final _rates = ReferenceRates();
+
   late String _from;
   late String _to;
-  final _amountCtrl = TextEditingController();
-  final _rateCtrl = TextEditingController();
-  String? _amountError;
-  String? _rateError;
+  Rate? _rate;
+  bool _rateConfirmed = false;
+  ReferenceRate? _ref;
+  bool _refLoading = false;
+  int _pairSeq = 0;
 
   @override
   void initState() {
     super.initState();
-    _from = widget.initialFrom;
-    _to = _pickInitialTo(_from);
-  }
-
-  String _pickInitialTo(String from) {
-    final wallet = widget.client.walletCurrencies;
-    for (final c in wallet) {
-      if (c != from) return c;
-    }
-    // fallback: первая разная из списка валют
-    for (final c in CurrencyUtils.supported) {
-      if (c != from) return c;
-    }
-    return from;
-  }
-
-  /// Валюты-источники = только те, в которых ненулевой баланс.
-  List<String> get _availableFrom {
-    final result = <String>{};
-    widget.balance.balancesByCurrency.forEach((c, v) {
-      if (v > 0.0049) result.add(c);
+    final sources = _fromOptions(widget.balance);
+    final initial = widget.initialFrom.trim().toUpperCase();
+    _from = sources.contains(initial) || sources.isEmpty ? initial : sources.first;
+    _to = _pickTo(_from);
+    _refLoading = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadReference();
     });
-    if (result.isEmpty) {
-      result.addAll(widget.client.walletCurrencies);
-    }
-    return result.toList()..sort();
   }
-
-  /// Валюты-цели = wallet_currencies клиента + основной список (без `from`).
-  List<String> get _availableTo {
-    final set = <String>{};
-    set.addAll(widget.client.walletCurrencies);
-    set.addAll(CurrencyUtils.supported);
-    set.remove(_from);
-    return set.toList()..sort();
-  }
-
-  double get _fromBalance =>
-      widget.balance.balancesByCurrency[_from] ?? 0;
-
-  double? get _amount => double.tryParse(_amountCtrl.text);
-  double? get _rate => double.tryParse(_rateCtrl.text);
-
-  double get _toAmount => (_amount ?? 0) * (_rate ?? 0);
 
   @override
   void dispose() {
-    _amountCtrl.dispose();
+    _amount.dispose();
     _rateCtrl.dispose();
     super.dispose();
   }
 
+  ClientBalance _balance(ClientBlocState state) =>
+      clientBalanceOf(state, widget.client.id) ?? widget.balance;
+
+  /// Источники — кошельки с положительным остатком.
+  List<String> _fromOptions(ClientBalance b) {
+    final list = [
+      for (final c in b.balancesByCurrency.keys)
+        if (walletAmount(b, c) > Decimal.zero) c,
+    ];
+    return CurrencyCatalog.sorted(list.isEmpty ? widget.client.walletCurrencies : list);
+  }
+
+  /// Цели — кошельки клиента и все валюты справочника, кроме источника.
+  List<String> _toOptions(String from) => [
+        for (final c in CurrencyCatalog.sorted({
+          ...widget.client.walletCurrencies,
+          ...CurrencyCatalog.codes,
+        }))
+          if (c != from) c,
+      ];
+
+  String _pickTo(String from) {
+    for (final c in widget.client.walletCurrencies) {
+      final up = c.toUpperCase();
+      if (up != from) return up;
+    }
+    final options = _toOptions(from);
+    return options.isEmpty ? from : options.first;
+  }
+
+  /// Справочный курс пары и предзаполнение поля, если оно пустое.
+  Future<void> _loadReference() async {
+    final seq = ++_pairSeq;
+    final from = _from;
+    final to = _to;
+    setState(() {
+      _ref = null;
+      _refLoading = true;
+    });
+    final ref = await _rates.lookup(from, to);
+    if (!mounted || seq != _pairSeq) return;
+    // RateField при смене пары очищает поле в post-frame — ждём конца кадра,
+    // чтобы предзаполнение не стёрлось.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || seq != _pairSeq) return;
+    setState(() {
+      _ref = ref;
+      _refLoading = false;
+    });
+    if (ref != null && _rateCtrl.text.trim().isEmpty) {
+      try {
+        final (base, quote) = Rate.orientation(from, to);
+        final quoted = Rate.quoted(from: from, to: to, value: ref.rate.valueIn(base, quote));
+        _rateCtrl.text = quoted.inputText;
+      } on ArgumentError {
+        // Справочник другой пары — оставляем поле пустым.
+      }
+    }
+  }
+
+  void _setFrom(String value) {
+    if (value == _from) return;
+    setState(() {
+      _from = value;
+      if (_to == _from) _to = _pickTo(_from);
+      _amount.decimal = null;
+    });
+    _loadReference();
+  }
+
+  void _setTo(String value) {
+    if (value == _to) return;
+    setState(() => _to = value);
+    _loadReference();
+  }
+
+  /// ⇄: котировка «1 сильная = X слабой» от направления не зависит, поэтому
+  /// введённый курс остаётся верным; сумма была в старой валюте — очищаем.
   void _swap() {
     setState(() {
       final old = _from;
       _from = _to;
       _to = old;
-      _amountCtrl.clear();
-      _rateCtrl.clear();
-      _amountError = null;
-      _rateError = null;
+      _amount.decimal = null;
     });
+    _loadReference();
   }
 
-  bool get _canSubmit {
-    final amount = _amount;
-    final rate = _rate;
-    if (amount == null || amount <= 0) return false;
-    if (rate == null || rate <= 0) return false;
-    if (amount > _fromBalance + 0.0001) return false;
-    return _from != _to;
+  /// Сколько получит клиент — как на сервере: round(amount × rate, 2).
+  Decimal? _toAmount(Decimal? amount) {
+    final r = _rate;
+    if (amount == null || r == null || amount <= Decimal.zero) return null;
+    try {
+      return (amount * r.multiplier(_from, _to)).round(scale: 2);
+    } on ArgumentError {
+      return null;
+    }
   }
 
-  void _submit(BuildContext context) {
-    final amount = _amount;
-    final rate = _rate;
-    if (amount == null || amount <= 0) {
-      setState(() => _amountError = 'Введите сумму > 0');
-      return;
+  Decimal? get _deviation {
+    final r = _rate;
+    final ref = _ref;
+    if (r == null || ref == null) return null;
+    try {
+      return r.deviationPercent(ref.rate);
+    } on ArgumentError {
+      return null;
     }
-    if (amount > _fromBalance + 0.0001) {
-      setState(() => _amountError =
-          'Недостаточно средств. Доступно: ${_fromBalance.formatCurrency()} $_from');
-      return;
-    }
-    if (rate == null || rate <= 0) {
-      setState(() => _rateError = 'Курс должен быть > 0');
-      return;
-    }
-
-    context.read<ClientBloc>().add(ClientConvertRequested(
-          clientId: widget.client.id,
-          fromCurrency: _from,
-          toCurrency: _to,
-          amount: amount,
-          rate: rate,
-        ));
-    Navigator.of(context).pop();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final isDark = context.isDark;
-    final scheme = Theme.of(context).colorScheme;
-    final secondary = isDark
-        ? AppColors.darkTextSecondary
-        : AppColors.lightTextSecondary;
+  bool get _isDirty => _amount.text.trim().isNotEmpty;
 
-    return BlocListener<ClientBloc, ClientBlocState>(
-      listenWhen: (a, b) => a.status != b.status,
-      listener: (ctx, state) {},
-      child: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            AppSpacing.lg,
-            AppSpacing.sm,
-            AppSpacing.lg,
-            AppSpacing.lg,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [AppColors.primary, AppColors.secondary],
-                      ),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Icon(AppIcons.swap_horiz,
-                        color: Colors.white, size: 22),
-                  ),
-                  const SizedBox(width: AppSpacing.sm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Конвертация валюты',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        Text(
-                          widget.client.name,
-                          style: TextStyle(fontSize: 11.5, color: secondary),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: AppSpacing.lg),
-
-              // ── Selectors row: from -> to ──
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: _CurrencyPicker(
-                        label: 'Из',
-                        value: _from,
-                        balance: _fromBalance,
-                        options: _availableFrom,
-                        onChanged: (v) {
-                          setState(() {
-                            _from = v;
-                            if (_to == _from) _to = _pickInitialTo(_from);
-                            _amountError = null;
-                          });
-                        },
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: AppSpacing.xs),
-                      child: Center(
-                        child: IconButton.filledTonal(
-                          onPressed: _swap,
-                          icon: const Icon(AppIcons.swap_horiz, size: 18),
-                          tooltip: 'Поменять местами',
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                              minWidth: 36, minHeight: 36),
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: _CurrencyPicker(
-                        label: 'В',
-                        value: _to,
-                        balance: widget.balance.balancesByCurrency[_to] ?? 0,
-                        options: _availableTo,
-                        onChanged: (v) => setState(() => _to = v),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: AppSpacing.md),
-
-              // ── Amount field ──
-              TextFormField(
-                controller: _amountCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Сумма к списанию',
-                  border: const OutlineInputBorder(),
-                  suffixText: _from,
-                  hintText: '0',
-                  errorText: _amountError,
-                  helperText:
-                      'Доступно: ${_fromBalance.formatCurrency()} $_from',
-                ),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [DecimalInputFormatter()],
-                onChanged: (_) => setState(() => _amountError = null),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-
-              // ── Rate field ──
-              TextFormField(
-                controller: _rateCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Курс · 1 $_from = ? $_to',
-                  border: const OutlineInputBorder(),
-                  prefixIcon: const Icon(AppIcons.percent, size: 18),
-                  suffixText: _to,
-                  hintText: _hintRate(_from, _to),
-                  errorText: _rateError,
-                ),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [DecimalInputFormatter()],
-                onChanged: (_) => setState(() => _rateError = null),
-              ),
-              const SizedBox(height: AppSpacing.lg),
-
-              // ── Preview ──
-              Container(
-                padding: const EdgeInsets.all(AppSpacing.md),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      AppColors.primary.withValues(alpha: 0.10),
-                      AppColors.secondary.withValues(alpha: 0.04),
-                    ],
-                  ),
-                  borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                  border: Border.all(
-                    color: AppColors.primary.withValues(alpha: 0.25),
-                    width: 0.6,
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Получит на кошелёк $_to',
-                      style: TextStyle(
-                          fontSize: 11.5,
-                          color: secondary,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.4),
-                    ),
-                    const SizedBox(height: 6),
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.baseline,
-                        textBaseline: TextBaseline.alphabetic,
-                        children: [
-                          Text(
-                            _toAmount > 0
-                                ? _toAmount.formatCurrency()
-                                : '0.00',
-                            style: GoogleFonts.jetBrainsMono(
-                              fontSize: 24,
-                              fontWeight: FontWeight.w800,
-                              color: scheme.onSurface,
-                              height: 1,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _to,
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.primary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (_amount != null && _rate != null && _toAmount > 0) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        '${_amount!.formatCurrency()} $_from × ${_rate!.toStringAsFixed(_rate! < 10 ? 4 : 2)} = ${_toAmount.formatCurrency()} $_to',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: secondary,
-                          fontFamily: 'JetBrains Mono',
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: AppSpacing.md),
-
-              // ── Actions ──
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      child: const Text('Отмена'),
-                    ),
-                  ),
-                  const SizedBox(width: AppSpacing.sm),
-                  Expanded(
-                    flex: 2,
-                    child: BlocBuilder<ClientBloc, ClientBlocState>(
-                      buildWhen: (a, b) => a.status != b.status,
-                      builder: (ctx, state) {
-                        final busy = state.status == ClientBlocStatus.operating;
-                        return FilledButton.icon(
-                          onPressed: (_canSubmit && !busy)
-                              ? () => _submit(context)
-                              : null,
-                          icon: busy
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(AppIcons.swap_horiz),
-                          label: const Text('Конвертировать'),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
+  MoneyOpSummary _summary({
+    required Decimal amount,
+    required Decimal received,
+    required Rate rate,
+    required ClientBalance balance,
+  }) {
+    final fromBefore = walletAmount(balance, _from);
+    final toBefore = walletAmount(balance, _to);
+    final dev = _deviation;
+    final ref = _ref;
+    final threshold = Rate.defaultDeviationThreshold;
+    return MoneyOpSummary(
+      lines: [
+        MoneySummaryLine.text('Клиент', widget.client.name),
+        MoneySummaryLine.money('Спишем', Money(amount, _from)),
+        MoneySummaryLine.money('Зачислим', Money(received, _to), emphasis: true),
+        MoneySummaryLine.text(
+          'Курс',
+          rate.label,
+          hint: ref == null || dev == null
+              ? 'В справочнике курса этой пары нет'
+              : 'Справочник: ${ref.rate.label} (${MoneyFormat.percent(dev)})',
         ),
-      ),
+      ],
+      balances: [
+        BalanceChange(
+          label: 'Кошелёк $_from',
+          before: Money(fromBefore, _from),
+          after: Money(fromBefore - amount, _from),
+        ),
+        BalanceChange(
+          label: 'Кошелёк $_to',
+          before: Money(toBefore, _to),
+          after: Money(toBefore + received, _to),
+        ),
+      ],
+      warnings: [
+        if (dev != null && dev.abs() > threshold)
+          'Курс отличается от справочника на ${MoneyFormat.percent(dev)} — подтверждён вручную',
+      ],
     );
   }
 
-  String _hintRate(String from, String to) {
-    // Подсказки для типичных пар.
-    const hints = {
-      'USD-UZS': '12700',
-      'USD-RUB': '92',
-      'USD-KZT': '460',
-      'USD-KGS': '88',
-      'USD-EUR': '0.92',
-      'EUR-USD': '1.08',
-      'RUB-UZS': '138',
-      'KGS-UZS': '143',
-    };
-    return hints['$from-$to'] ?? '1.0';
+  Future<void> _submit() async {
+    if (!validateAppForm(_formKey)) return;
+    final amount = _amount.decimal;
+    final rate = _rate;
+    final received = _toAmount(amount);
+    if (amount == null || rate == null || received == null) return;
+
+    final bloc = context.read<ClientBloc>();
+    final clientId = widget.client.id;
+    final from = _from;
+    final to = _to;
+    final multiplier = rate.multiplier(from, to).toDouble();
+
+    final done = await confirmMoneyOp(
+      context,
+      title: 'Провести конвертацию?',
+      summary: _summary(
+        amount: amount,
+        received: received,
+        rate: rate,
+        balance: _balance(bloc.state),
+      ),
+      confirmLabel: 'Конвертировать',
+      onConfirm: () async {
+        final completer = Completer<void>();
+        bloc.add(ClientConvertRequested(
+          clientId: clientId,
+          fromCurrency: from,
+          toCurrency: to,
+          amount: amount.toDouble(),
+          rate: multiplier,
+          // Описание в журнале — в той же нотации, что видел оператор
+          // (сервер иначе пишет сырой множитель вида 7.8e-05).
+          description: 'Конвертация $from → $to · ${rate.label}',
+          completer: completer,
+        ));
+        await completer.future.timeout(kClientOpTimeout);
+      },
+    );
+    if (done && mounted) Navigator.of(context).pop(true);
   }
-}
-
-class _CurrencyPicker extends StatelessWidget {
-  const _CurrencyPicker({
-    required this.label,
-    required this.value,
-    required this.balance,
-    required this.options,
-    required this.onChanged,
-  });
-
-  final String label;
-  final String value;
-  final double balance;
-  final List<String> options;
-  final ValueChanged<String> onChanged;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isDark = context.isDark;
-    final secondary = isDark
-        ? AppColors.darkTextSecondary
-        : AppColors.lightTextSecondary;
-    final opts = options.contains(value) ? options : [value, ...options];
+    final theme = Theme.of(context);
+    final secondary = FormKitStyle.secondaryText(context);
+    final balance = _balance(context.watch<ClientBloc>().state);
+    final fromOptions = _fromOptions(balance);
+    final toOptions = _toOptions(_from);
+    final fromBalance = walletAmount(balance, _from);
+    final amount = _amount.decimal;
+    final received = _toAmount(amount);
+    final wide = AppFormScope.of(context) != AppFormPresentation.page;
 
-    return Container(
-      padding:
-          const EdgeInsets.symmetric(horizontal: 10, vertical: AppSpacing.xs),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-        border: Border.all(
-          color: scheme.outline.withValues(alpha: 0.3),
-        ),
+    final fromSelect = SearchSelect<String>(
+      label: 'Из кошелька',
+      items: fromOptions,
+      value: fromOptions.contains(_from) ? _from : null,
+      itemLabel: (c) => c,
+      itemSubtitle: (c) => MoneyFormat.format(walletAmount(balance, c), c),
+      requiredMessage: 'Выберите кошелёк',
+      onChanged: (c) {
+        if (c != null) _setFrom(c);
+      },
+    );
+    final toSelect = SearchSelect<String>(
+      label: 'В кошелёк',
+      items: toOptions,
+      value: toOptions.contains(_to) ? _to : null,
+      itemLabel: (c) => c,
+      itemSubtitle: (c) {
+        final v = walletAmount(balance, c);
+        return v == Decimal.zero ? CurrencyCatalog.name(c) : MoneyFormat.format(v, c);
+      },
+      requiredMessage: 'Выберите валюту',
+      recentKey: 'client.convert_to',
+      onChanged: (c) {
+        if (c != null) _setTo(c);
+      },
+    );
+    final swapButton = IconButton.filledTonal(
+      onPressed: _swap,
+      tooltip: 'Поменять местами',
+      icon: const Icon(AppIcons.swap_horiz, size: AppSpacing.iconMd),
+    );
+
+    return AppFormLayout(
+      isDirty: _isDirty,
+      actionBar: FormActionBar(
+        primaryLabel: 'Конвертировать',
+        primaryIcon: AppIcons.swap_horiz,
+        onPrimary: fromOptions.isEmpty ? null : _submit,
+        disabledReason: fromOptions.isEmpty ? 'На кошельках клиента нет средств' : null,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 10.5,
-              color: secondary,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.4,
+      child: Form(
+        key: _formKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: fromSelect),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: AppSpacing.xs, vertical: AppSpacing.xs),
+                  child: swapButton,
+                ),
+                Expanded(child: toSelect),
+              ],
             ),
-          ),
-          DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: opts.contains(value) ? value : opts.first,
-              isExpanded: true,
-              isDense: true,
-              items: opts
-                  .map(
-                    (c) => DropdownMenuItem(
-                      value: c,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(CurrencyUtils.flag(c),
-                              style: const TextStyle(fontSize: 14)),
-                          const SizedBox(width: 6),
-                          Text(c,
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                              )),
-                        ],
-                      ),
-                    ),
-                  )
-                  .toList(),
-              onChanged: (v) {
-                if (v != null) onChanged(v);
-              },
+            const SizedBox(height: AppSpacing.lg),
+            MoneyField(
+              controller: _amount,
+              currency: _from,
+              label: 'Сумма к списанию',
+              available: fromBalance,
+              autofocus: wide,
+              onChanged: (_) => setState(() {}),
             ),
-          ),
-          Text(
-            balance.formatCurrency(),
-            style: TextStyle(
-              fontSize: 11,
-              color: balance > 0.0049 ? AppColors.primary : secondary,
-              fontFamily: 'JetBrains Mono',
-              fontWeight: FontWeight.w600,
+            const SizedBox(height: AppSpacing.md),
+            RateField(
+              from: _from,
+              to: _to,
+              controller: _rateCtrl,
+              reference: _ref?.rate,
+              onChanged: (r) => setState(() => _rate = r),
+              onConfirmationChanged: (v) => setState(() => _rateConfirmed = v),
+              onFieldSubmitted: (_) => _submit(),
+              textInputAction: TextInputAction.done,
             ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
+            if (_refLoading)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpacing.xs),
+                child: Text(
+                  'Ищем курс в справочнике…',
+                  style: theme.textTheme.bodySmall?.copyWith(color: secondary),
+                ),
+              )
+            else if (_ref == null)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpacing.xs),
+                child: Text(
+                  'В справочнике нет курса $_from/$_to — проверьте курс особенно внимательно.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: FormKitStyle.warning(context)),
+                ),
+              ),
+            if (amount != null && received != null && _rate != null) ...[
+              const SizedBox(height: AppSpacing.lg),
+              MoneyOpSummary(
+                title: 'Итог',
+                lines: [
+                  MoneySummaryLine.money('Спишем', Money(amount, _from)),
+                  MoneySummaryLine.money('Зачислим', Money(received, _to), emphasis: true),
+                  MoneySummaryLine.text('Курс', _rate!.label),
+                ],
+                balances: [
+                  BalanceChange(
+                    label: 'Кошелёк $_from',
+                    before: Money(fromBalance, _from),
+                    after: Money(fromBalance - amount, _from),
+                  ),
+                  BalanceChange(
+                    label: 'Кошелёк $_to',
+                    before: Money(walletAmount(balance, _to), _to),
+                    after: Money(walletAmount(balance, _to) + received, _to),
+                  ),
+                ],
+                warnings: [
+                  if (_deviation != null &&
+                      _deviation!.abs() > Rate.defaultDeviationThreshold &&
+                      !_rateConfirmed)
+                    'Курс отличается от справочника на ${MoneyFormat.percent(_deviation!)}',
+                ],
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

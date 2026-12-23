@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:ethnocount/core/constants/field_limits.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:ethnocount/core/constants/app_colors.dart';
@@ -19,7 +20,11 @@ import 'package:ethnocount/data/datasources/remote/audit_remote_ds.dart';
 import 'package:ethnocount/data/datasources/remote/ledger_remote_ds.dart';
 import 'package:ethnocount/domain/entities/audit_log.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:ethnocount/presentation/approvals/widgets/reason_confirm_dialog.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/branches/account_history.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit_style.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
 class AdminPanelPage extends StatefulWidget {
@@ -367,56 +372,79 @@ class _AdminPanelPageState extends State<AdminPanelPage>
     return _users;
   }
 
+  /// Удаление сотрудника — с обязательной причиной (F6). Причина уходит
+  /// в `admin-delete-user` и пишется в журнал аудита. Сервер сам решает:
+  /// без истории — удалить, с историей операций — деактивировать и
+  /// заблокировать вход (записи сохраняются).
   Future<void> _confirmDeleteUser(BuildContext context, AppUser user) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(AppIcons.warning_amber, color: Colors.red),
-            SizedBox(width: 8),
-            Expanded(child: Text('Удалить сотрудника?')),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '${user.displayName} (${user.email}) будет удалён без возможности восстановления.',
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            const Text(
-              'Учётная запись и пароль будут стёрты. Войти больше нельзя.',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogCtx).pop(false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.of(dialogCtx).pop(true),
-            icon: const Icon(AppIcons.delete_forever),
-            label: const Text('Удалить'),
-          ),
-        ],
-      ),
+    String? serverMessage;
+    final reason = await showReasonConfirmDialog(
+      context,
+      title: 'Удалить сотрудника?',
+      message: '${user.displayName} (${user.email})',
+      consequences: const [
+        'Войти в систему сотрудник больше не сможет',
+        'Если у сотрудника есть операции — он будет деактивирован, '
+            'история сохранится',
+        'Если операций нет — учётная запись удаляется полностью',
+      ],
+      confirmLabel: 'Удалить',
+      confirmIcon: AppIcons.delete_forever,
+      destructive: true,
+      reasonLabel: 'Причина удаления',
+      quickReasons: const [
+        'Увольнение',
+        'Перевод в другой филиал',
+        'Дубль учётной записи',
+        'Компрометация пароля',
+      ],
+      errorTitle: 'Сотрудник не удалён',
+      onConfirm: (reason) async {
+        serverMessage = await _deleteUserWithReason(user.id, reason);
+      },
     );
-    if (confirmed != true || !context.mounted) return;
-    final result = await sl<UserRemoteDataSource>().deleteUser(user.id);
-    if (!context.mounted) return;
-    if (result['success'] == true) {
-      context.showSuccessSnackBar('${user.displayName} удалён');
-    } else {
-      context.showSnackBar(
-        result['error']?.toString() ?? 'Ошибка удаления',
-        isError: true,
+    if (reason == null || !context.mounted) return;
+    context.showSuccessSnackBar(
+      serverMessage == null || serverMessage!.isEmpty
+          ? '${user.displayName} удалён'
+          : '${user.displayName}: $serverMessage',
+    );
+  }
+
+  /// `admin-delete-user` с причиной. `UserRemoteDataSource.deleteUser`
+  /// причину не передаёт, поэтому вызываем функцию здесь и затем
+  /// обновляем список сотрудников. Возвращает текст сервера (что сделано).
+  Future<String?> _deleteUserWithReason(String userId, String reason) async {
+    final ds = sl<UserRemoteDataSource>();
+    FunctionResponse res;
+    try {
+      res = await Supabase.instance.client.functions.invoke(
+        'admin-delete-user',
+        body: {'userId': userId, 'reason': reason},
+      );
+    } on FunctionException catch (e) {
+      final d = e.details;
+      if (d is Map && d['error'] != null) {
+        throw HumanError(
+          message: d['error'].toString(),
+          kind: HumanErrorKind.server,
+          details: e.toString(),
+        );
+      }
+      rethrow;
+    }
+    final data = res.data;
+    if (res.status != 200 || data is! Map || data['success'] != true) {
+      throw HumanError(
+        message: (data is Map && data['error'] != null)
+            ? data['error'].toString()
+            : 'Не удалось удалить сотрудника.',
+        kind: HumanErrorKind.server,
+        details: 'admin-delete-user: HTTP ${res.status}',
       );
     }
+    await ds.refreshUsers();
+    return data['message']?.toString();
   }
 
   void _showEditBranchDialog(BuildContext context, Branch branch) {
@@ -1824,7 +1852,7 @@ class _BalanceAuditDialogState extends State<_BalanceAuditDialog> {
   List<BalanceAuditRow> _rows = const [];
   bool _loading = true;
   bool _running = false;
-  String? _error;
+  Object? _error;
   bool _showOnlyDiff = true;
 
   @override
@@ -1848,7 +1876,7 @@ class _BalanceAuditDialogState extends State<_BalanceAuditDialog> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = e.toString();
+        _error = e;
         _loading = false;
       });
     }
@@ -1885,7 +1913,7 @@ class _BalanceAuditDialogState extends State<_BalanceAuditDialog> {
       await _runAudit();
     } catch (e) {
       if (!mounted) return;
-      context.showSnackBar(e.toString(), isError: true);
+      context.showSnackBar(humanizeError(e), isError: true);
     } finally {
       if (mounted) setState(() => _running = false);
     }
@@ -1900,7 +1928,7 @@ class _BalanceAuditDialogState extends State<_BalanceAuditDialog> {
       await _runAudit();
     } catch (e) {
       if (!mounted) return;
-      context.showSnackBar(e.toString(), isError: true);
+      context.showSnackBar(humanizeError(e), isError: true);
     } finally {
       if (mounted) setState(() => _running = false);
     }
@@ -1999,9 +2027,14 @@ class _BalanceAuditDialogState extends State<_BalanceAuditDialog> {
                     ? const Center(child: CircularProgressIndicator())
                     : _error != null
                         ? Center(
-                            child: Text(
-                              _error!,
-                              style: TextStyle(color: scheme.error),
+                            child: ConstrainedBox(
+                              constraints:
+                                  const BoxConstraints(maxWidth: 520),
+                              child: FormErrorBanner(
+                                error: _error,
+                                title: 'Аудит балансов не выполнен',
+                                onRetry: _runAudit,
+                              ),
                             ),
                           )
                         : visible.isEmpty
@@ -2545,18 +2578,31 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
   final _nameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
   String _role = 'accountant';
   final Set<String> _selectedBranches = {};
   AccountantPermissions _permissions = AccountantPermissions.all;
   bool _loading = false;
   bool _obscure = true;
+  Object? _error;
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _emailCtrl.dispose();
     _passCtrl.dispose();
+    _phoneCtrl.dispose();
     super.dispose();
+  }
+
+  /// Страна телефона по умолчанию — по валюте первого выбранного филиала.
+  PhoneCountry get _defaultPhoneCountry {
+    for (final b in widget.branches) {
+      if (_selectedBranches.contains(b.id)) {
+        return PhoneCountry.forCurrency(b.baseCurrency) ?? PhoneCountry.uz;
+      }
+    }
+    return PhoneCountry.uz;
   }
 
   @override
@@ -2625,6 +2671,11 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
                     if (v.length < 6) return 'Минимум 6 символов';
                     return null;
                   },
+                ),
+                const SizedBox(height: AppSpacing.md),
+                PhoneField(
+                  controller: _phoneCtrl,
+                  defaultCountry: _defaultPhoneCountry,
                 ),
                 const SizedBox(height: AppSpacing.md),
                 DropdownButtonFormField<String>(
@@ -2718,6 +2769,15 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
                     ),
                   ),
                 ],
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  FormErrorBanner(
+                    error: _error,
+                    title: 'Сотрудник не создан',
+                    onRetry: _submit,
+                    onDismiss: () => setState(() => _error = null),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2737,8 +2797,12 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final ds = sl<UserRemoteDataSource>();
       final result = await ds.createUser(
@@ -2751,22 +2815,44 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
       );
       if (!mounted) return;
       if (result['success'] == true) {
+        // Телефон — отдельным вызовом профиля (createUser его не принимает).
+        // Сотрудник уже создан: ошибку телефона не превращаем в повторное
+        // создание, а сообщаем отдельно.
+        final phone = PhoneField.e164Of(_phoneCtrl.text,
+            defaultCountry: _defaultPhoneCountry);
+        final userId = result['userId']?.toString();
+        Object? phoneError;
+        if (phone != null && phone.isNotEmpty && userId != null) {
+          try {
+            await ds.updateUserProfile(userId, phone: phone);
+          } catch (e) {
+            phoneError = e;
+          }
+        }
+        if (!mounted) return;
+        final messenger = ScaffoldMessenger.of(context);
         Navigator.of(context).pop();
         widget.onCreated();
+        if (phoneError != null) {
+          messenger.showSnackBar(SnackBar(
+            content: Text('Сотрудник создан, но телефон не сохранён: '
+                '${humanizeError(phoneError)}'),
+            behavior: SnackBarBehavior.floating,
+          ));
+        }
       } else {
         _showError(result['error']?.toString() ?? 'Ошибка');
       }
     } catch (e) {
-      if (mounted) _showError(e.toString());
+      if (mounted) _showError(e);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  void _showError(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-    );
+  /// Ошибка — плашкой внутри формы (SnackBar под модальным окном не виден).
+  void _showError(Object error) {
+    setState(() => _error = error);
   }
 
   List<Widget> _permissionCheckboxes(BuildContext context) {
@@ -2805,13 +2891,20 @@ class _EditUserDialog extends StatefulWidget {
 }
 
 class _EditUserDialogState extends State<_EditUserDialog> {
+  final _formKey = GlobalKey<FormState>();
   late String _role;
   late bool _isActive;
   late Set<String> _assignedBranches;
   late AccountantPermissions _permissions;
   late final TextEditingController _nameCtrl;
   late final TextEditingController _emailCtrl;
+  late final TextEditingController _phoneCtrl;
   bool _loading = false;
+  Object? _error;
+
+  /// E.164 из PhoneField; пока поле не трогали — телефон не меняем.
+  String? _phoneE164;
+  bool _phoneTouched = false;
 
   @override
   void initState() {
@@ -2822,13 +2915,25 @@ class _EditUserDialogState extends State<_EditUserDialog> {
     _permissions = widget.user.permissions;
     _nameCtrl = TextEditingController(text: widget.user.displayName);
     _emailCtrl = TextEditingController(text: widget.user.email);
+    _phoneCtrl = TextEditingController(text: widget.user.phone ?? '');
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
     _emailCtrl.dispose();
+    _phoneCtrl.dispose();
     super.dispose();
+  }
+
+  /// Страна телефона по умолчанию — по валюте первого филиала сотрудника.
+  PhoneCountry get _defaultPhoneCountry {
+    for (final b in widget.branches) {
+      if (_assignedBranches.contains(b.id)) {
+        return PhoneCountry.forCurrency(b.baseCurrency) ?? PhoneCountry.uz;
+      }
+    }
+    return PhoneCountry.uz;
   }
 
   @override
@@ -2847,17 +2952,30 @@ class _EditUserDialogState extends State<_EditUserDialog> {
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextFormField(
                 controller: _nameCtrl,
                 decoration: const InputDecoration(
-                  labelText: 'Полное имя',
+                  labelText: 'Полное имя *',
                   border: OutlineInputBorder(),
                   prefixIcon: Icon(AppIcons.person_outline),
                 ),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? 'Введите имя' : null,
+              ),
+              const SizedBox(height: AppSpacing.md),
+              PhoneField(
+                controller: _phoneCtrl,
+                defaultCountry: _defaultPhoneCountry,
+                onChanged: (e164) {
+                  _phoneTouched = true;
+                  _phoneE164 = e164;
+                },
               ),
               const SizedBox(height: AppSpacing.md),
 
@@ -2943,7 +3061,17 @@ class _EditUserDialogState extends State<_EditUserDialog> {
                 const SizedBox(height: AppSpacing.sm),
                 ..._editPermissionCheckboxes(),
               ],
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Изменения не сохранены',
+                  onRetry: _submit,
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -2961,7 +3089,12 @@ class _EditUserDialogState extends State<_EditUserDialog> {
   }
 
   Future<void> _submit() async {
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final ds = sl<UserRemoteDataSource>();
       final roleChanged = _role != widget.user.role.name;
@@ -2977,20 +3110,23 @@ class _EditUserDialogState extends State<_EditUserDialog> {
         email: emailChanged ? _emailCtrl.text.trim() : null,
       );
       if (!mounted) return;
-      if (result['success'] == true) {
-        Navigator.of(context).pop();
-        widget.onUpdated();
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(result['error']?.toString() ?? 'Ошибка'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-        );
+      if (result['success'] != true) {
+        setState(() => _error = result['error']?.toString() ??
+            'Не удалось сохранить изменения.');
+        return;
       }
+      // Телефон сотрудника хранится в E.164; '' — очистить.
+      if (_phoneTouched) {
+        final newPhone = _phoneE164 ?? '';
+        if (newPhone != (widget.user.phone ?? '')) {
+          await ds.updateUserProfile(widget.user.id, phone: newPhone);
+        }
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      widget.onUpdated();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.toString()), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-        );
-      }
+      if (mounted) setState(() => _error = e);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -3031,10 +3167,14 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
   late final TextEditingController _addressCtrl;
   late final TextEditingController _phoneCtrl;
   late final TextEditingController _notesCtrl;
-  late final TextEditingController _codeReasonCtrl;
   late String _currency;
   late String _originalCode;
   bool _loading = false;
+  Object? _error;
+
+  /// E.164 из PhoneField; пока поле не трогали — шлём прежний номер.
+  String? _phoneE164;
+  bool _phoneTouched = false;
 
   static const _currencies = ['USD', 'USDT', 'EUR', 'RUB', 'UZS', 'AED', 'CNY', 'KZT', 'TJS', 'TRY', 'KGS'];
 
@@ -3046,7 +3186,6 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
     _addressCtrl = TextEditingController(text: widget.branch.address ?? '');
     _phoneCtrl = TextEditingController(text: widget.branch.phone ?? '');
     _notesCtrl = TextEditingController(text: widget.branch.notes ?? '');
-    _codeReasonCtrl = TextEditingController();
     _originalCode = widget.branch.code;
     _currency = widget.branch.baseCurrency;
   }
@@ -3058,53 +3197,43 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
     _addressCtrl.dispose();
     _phoneCtrl.dispose();
     _notesCtrl.dispose();
-    _codeReasonCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
     final newCode = _codeCtrl.text.trim().toUpperCase();
     final codeChanged = newCode != _originalCode;
 
+    // F6: смена кода филиала — только с причиной (пишется в
+    // branch_code_history и журнал аудита).
+    String? codeReason;
     if (codeChanged) {
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Подтвердите смену кода'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Код филиала будет изменён:\n  «$_originalCode»  →  «$newCode»',
-                  style: const TextStyle(fontWeight: FontWeight.w500)),
-              const SizedBox(height: AppSpacing.md),
-              const Text(
-                'Старый код останется в ссылках прежних переводов/леджера. '
-                'Изменение будет записано в branch_code_history.',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-              const SizedBox(height: AppSpacing.md),
-              TextField(
-                controller: _codeReasonCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Причина (опционально)',
-                  border: OutlineInputBorder(),
-                ),
-                maxLines: 2,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Изменить')),
-          ],
-        ),
+      codeReason = await showReasonConfirmDialog(
+        context,
+        title: 'Подтвердите смену кода',
+        message: 'Код филиала будет изменён: «$_originalCode» → «$newCode»',
+        consequences: const [
+          'Старый код останется в номерах прежних переводов и в журнале',
+          'Изменение будет записано в историю кодов филиала',
+        ],
+        confirmLabel: 'Изменить код',
+        icon: AppIcons.code,
+        reasonLabel: 'Причина смены кода',
+        quickReasons: const [
+          'Ошибка в коде',
+          'Переименование филиала',
+          'Унификация кодов',
+        ],
       );
-      if (confirm != true) return;
+      if (codeReason == null || !mounted) return;
     }
 
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     final repo = sl<BranchRepository>();
     final result = await repo.updateBranch(
       branchId: widget.branch.id,
@@ -3112,16 +3241,14 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
       code: newCode,
       baseCurrency: _currency,
       address: _addressCtrl.text.trim(),
-      phone: _phoneCtrl.text.trim(),
+      phone: _phoneTouched ? (_phoneE164 ?? '') : (widget.branch.phone ?? ''),
       notes: _notesCtrl.text.trim(),
-      codeChangeReason: codeChanged ? _codeReasonCtrl.text.trim() : null,
+      codeChangeReason: codeChanged ? codeReason : null,
     );
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: ${failure.message}'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         widget.onUpdated();
@@ -3157,10 +3284,10 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
       widget.onUpdated();
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: $e'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      );
+      setState(() {
+        _loading = false;
+        _error = e;
+      });
     }
   }
 
@@ -3193,6 +3320,8 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  maxLength: FieldLimits.entityName,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _nameCtrl,
                   autofocus: true,
                   decoration: const InputDecoration(
@@ -3244,17 +3373,19 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.sm),
-                TextFormField(
+                PhoneField(
                   controller: _phoneCtrl,
-                  keyboardType: TextInputType.phone,
-                  decoration: const InputDecoration(
-                    labelText: 'Телефон',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(AppIcons.phone),
-                  ),
+                  defaultCountry:
+                      PhoneCountry.forCurrency(_currency) ?? PhoneCountry.uz,
+                  onChanged: (e164) {
+                    _phoneTouched = true;
+                    _phoneE164 = e164;
+                  },
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 TextFormField(
+                  maxLength: FieldLimits.note,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _notesCtrl,
                   maxLines: 2,
                   decoration: const InputDecoration(
@@ -3275,6 +3406,14 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
                     minimumSize: const Size.fromHeight(42),
                   ),
                 ),
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  FormErrorBanner(
+                    error: _error,
+                    title: 'Филиал не сохранён',
+                    onDismiss: () => setState(() => _error = null),
+                  ),
+                ],
               ],
             ),
           ),
@@ -3313,6 +3452,9 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
   final _notesCtrl = TextEditingController();
   String _currency = 'USD';
   bool _loading = false;
+  Object? _error;
+  String? _phoneE164;
+  bool _phoneTouched = false;
 
   static const _currencies = ['USD', 'USDT', 'EUR', 'RUB', 'UZS', 'AED', 'CNY', 'KZT', 'TJS', 'TRY', 'KGS'];
 
@@ -3345,6 +3487,8 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  maxLength: FieldLimits.entityName,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _nameCtrl,
                   autofocus: true,
                   decoration: const InputDecoration(
@@ -3397,17 +3541,19 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.sm),
-                TextFormField(
+                PhoneField(
                   controller: _phoneCtrl,
-                  keyboardType: TextInputType.phone,
-                  decoration: const InputDecoration(
-                    labelText: 'Телефон',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(AppIcons.phone),
-                  ),
+                  defaultCountry:
+                      PhoneCountry.forCurrency(_currency) ?? PhoneCountry.uz,
+                  onChanged: (e164) {
+                    _phoneTouched = true;
+                    _phoneE164 = e164;
+                  },
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 TextFormField(
+                  maxLength: FieldLimits.note,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _notesCtrl,
                   maxLines: 2,
                   decoration: const InputDecoration(
@@ -3416,6 +3562,15 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
                     prefixIcon: Icon(AppIcons.note),
                   ),
                 ),
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  FormErrorBanner(
+                    error: _error,
+                    title: 'Филиал не создан',
+                    onRetry: _submit,
+                    onDismiss: () => setState(() => _error = null),
+                  ),
+                ],
               ],
             ),
           ),
@@ -3435,23 +3590,30 @@ class _CreateBranchDialogState extends State<_CreateBranchDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final phone = _phoneTouched
+        ? _phoneE164
+        : PhoneField.e164Of(_phoneCtrl.text,
+            defaultCountry:
+                PhoneCountry.forCurrency(_currency) ?? PhoneCountry.uz);
     final repo = sl<BranchRepository>();
     final result = await repo.createBranch(
       name: _nameCtrl.text.trim(),
       code: _codeCtrl.text.trim().toUpperCase(),
       baseCurrency: _currency,
       address: _addressCtrl.text.trim().isEmpty ? null : _addressCtrl.text.trim(),
-      phone: _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
+      phone: (phone == null || phone.isEmpty) ? null : phone,
       notes: _notesCtrl.text.trim().isEmpty ? null : _notesCtrl.text.trim(),
     );
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: ${failure.message}'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         widget.onCreated();
@@ -3482,6 +3644,7 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
   AccountType _type = AccountType.cash;
   late String _currency;
   bool _loading = false;
+  Object? _error;
 
   static const _currencies = ['USD', 'USDT', 'EUR', 'RUB', 'UZS', 'AED', 'CNY', 'KZT', 'TJS', 'TRY', 'KGS'];
 
@@ -3516,6 +3679,8 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextFormField(
+                  maxLength: FieldLimits.entityName,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _nameCtrl,
                   autofocus: true,
                   decoration: const InputDecoration(
@@ -3593,12 +3758,23 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
                   ]),
                   const SizedBox(height: AppSpacing.sm),
                   TextFormField(
+                    maxLength: FieldLimits.note,
+                    buildCounter: FieldLimits.noCounter,
                     controller: _notesCtrl,
                     maxLines: 2,
                     decoration: const InputDecoration(
                       labelText: 'Заметки',
                       border: OutlineInputBorder(),
                     ),
+                  ),
+                ],
+                if (_error != null) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  FormErrorBanner(
+                    error: _error,
+                    title: 'Счёт не создан',
+                    onRetry: _submit,
+                    onDismiss: () => setState(() => _error = null),
                   ),
                 ],
               ],
@@ -3619,8 +3795,12 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     final repo = sl<BranchRepository>();
     final isCard = _type == AccountType.card;
     final (mm, yy) = _parseExpiry(_expiryCtrl.text);
@@ -3639,9 +3819,7 @@ class _AddAccountDialogState extends State<_AddAccountDialog> {
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: ${failure.message}'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         widget.onCreated();
@@ -3690,6 +3868,7 @@ class _EditAccountDialog extends StatefulWidget {
 }
 
 class _EditAccountDialogState extends State<_EditAccountDialog> {
+  final _formKey = GlobalKey<FormState>();
   late final TextEditingController _nameCtrl;
   late final TextEditingController _cardNumberCtrl;
   late final TextEditingController _cardholderCtrl;
@@ -3701,6 +3880,14 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
   bool _loading = false;
   bool _revealCard = false;
   bool _clearCard = false;
+  Object? _error;
+
+  /// F6: есть ли проводки по счёту. Пока не проверили (`_opsChecked`) и
+  /// если проводки есть или проверка не удалась — валюта и тип заблокированы.
+  bool _opsChecked = false;
+  bool? _hasOps;
+
+  bool get _lockCurrencyAndType => !_opsChecked || _hasOps != false;
 
   static const _currencies = ['USD', 'USDT', 'EUR', 'RUB', 'UZS', 'AED', 'CNY', 'KZT', 'TJS', 'TRY', 'KGS'];
 
@@ -3719,6 +3906,14 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     _notesCtrl = TextEditingController(text: a.notes ?? '');
     _type = a.type;
     _currency = a.currency;
+    accountHasOperations(branchId: widget.branch.id, accountId: a.id)
+        .then((has) {
+      if (!mounted) return;
+      setState(() {
+        _opsChecked = true;
+        _hasOps = has;
+      });
+    });
   }
 
   @override
@@ -3757,10 +3952,14 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
       content: SizedBox(
         width: 420,
         child: SingleChildScrollView(
-          child: Column(
+          child: Form(
+            key: _formKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
+                maxLength: FieldLimits.entityName,
+                buildCounter: FieldLimits.noCounter,
                 controller: _nameCtrl,
                 autofocus: true,
                 decoration: const InputDecoration(
@@ -3774,17 +3973,38 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
               DropdownButtonFormField<AccountType>(
                 key: ValueKey('edit-acc-type-$_type'),
                 initialValue: _type,
-                decoration: const InputDecoration(labelText: 'Тип счёта', border: OutlineInputBorder()),
+                decoration: InputDecoration(
+                  labelText: 'Тип счёта',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: _lockCurrencyAndType
+                      ? const Icon(AppIcons.lock_outline, size: 18)
+                      : null,
+                ),
                 items: AccountType.values.map((t) => DropdownMenuItem(value: t, child: Text(t.displayName))).toList(),
-                onChanged: (v) => setState(() => _type = v ?? _type),
+                onChanged: _lockCurrencyAndType
+                    ? null
+                    : (v) => setState(() => _type = v ?? _type),
               ),
               const SizedBox(height: AppSpacing.md),
               DropdownButtonFormField<String>(
                 key: ValueKey('edit-acc-curr-$_currency'),
-                initialValue: _currency,
-                decoration: const InputDecoration(labelText: 'Валюта', border: OutlineInputBorder()),
+                initialValue: _currencies.contains(_currency) ? _currency : null,
+                decoration: InputDecoration(
+                  labelText: 'Валюта',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: _lockCurrencyAndType
+                      ? const Icon(AppIcons.lock_outline, size: 18)
+                      : null,
+                  helperText: !_opsChecked
+                      ? 'Проверяем историю счёта…'
+                      : (_hasOps != false ? accountLockHint(_hasOps) : null),
+                  helperMaxLines: 3,
+                ),
+                hint: Text(_currency),
                 items: _currencies.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
-                onChanged: (v) => setState(() => _currency = v ?? _currency),
+                onChanged: _lockCurrencyAndType
+                    ? null
+                    : (v) => setState(() => _currency = v ?? _currency),
               ),
               if (isCard) ...[
                 const SizedBox(height: AppSpacing.lg),
@@ -3857,6 +4077,8 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
                 ]),
                 const SizedBox(height: AppSpacing.sm),
                 TextFormField(
+                  maxLength: FieldLimits.note,
+                  buildCounter: FieldLimits.noCounter,
                   controller: _notesCtrl,
                   maxLines: 2,
                   decoration: const InputDecoration(
@@ -3878,7 +4100,16 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
                   minimumSize: const Size.fromHeight(42),
                 ),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Счёт не сохранён',
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -3896,15 +4127,19 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
   }
 
   Future<void> _submit() async {
-    if (_nameCtrl.text.trim().isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Введите название счёта'), behavior: SnackBarBehavior.floating),
-      );
-      return;
-    }
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    // Валюту/тип после первой операции не меняем — даже если поле успело
+    // измениться до ответа проверки истории.
+    final locked = _hasOps != false;
+    final type = locked ? widget.account.type : _type;
+    final currency = locked ? widget.account.currency : _currency;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     final repo = sl<BranchRepository>();
-    final isCard = _type == AccountType.card;
+    final isCard = type == AccountType.card;
     final (mm, yy) = _parseExpiry(_expiryCtrl.text);
     // SEC: поле префиллится пустым (полный PAN не показываем). Пустое поле =
     // «не менять номер», поэтому отправляем cardNumber только если пользователь
@@ -3913,8 +4148,8 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     final result = await repo.updateBranchAccount(
       accountId: widget.account.id,
       name: _nameCtrl.text.trim(),
-      type: _type,
-      currency: _currency,
+      type: type,
+      currency: currency,
       cardNumber:
           isCard && !_clearCard && typedCard.isNotEmpty ? typedCard : null,
       clearCardNumber: _clearCard,
@@ -3927,9 +4162,7 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
     if (!mounted) return;
     setState(() => _loading = false);
     result.fold(
-      (failure) => ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: ${failure.message}'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      ),
+      (failure) => setState(() => _error = failure),
       (_) {
         Navigator.of(context).pop();
         widget.onUpdated();
@@ -3963,10 +4196,10 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
       widget.onUpdated();
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Ошибка: $e'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-      );
+      setState(() {
+        _loading = false;
+        _error = e;
+      });
     }
   }
 }
@@ -3991,11 +4224,39 @@ class _AdjustBalanceDialog extends StatefulWidget {
 
 class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
   final _formKey = GlobalKey<FormState>();
-  final _amountCtrl = TextEditingController();
+  final _amountCtrl = MoneyEditingController();
   final _descCtrl = TextEditingController();
   String _operation = 'credit'; // credit = пополнение, debit = списание
   String _refType = 'adjustment'; // adjustment or openingBalance
   bool _loading = false;
+  Object? _error;
+
+  /// «Начальный баланс» допустим только на счёт без проводок (AD-11).
+  /// `null` — ещё проверяем или проверить не удалось → запрещено.
+  bool? _hasOps;
+  bool _opsChecked = false;
+
+  bool get _openingAllowed => _opsChecked && _hasOps == false;
+
+  static const _minReason = 5;
+
+  @override
+  void initState() {
+    super.initState();
+    accountHasOperations(
+      branchId: widget.branch.id,
+      accountId: widget.account.id,
+    ).then((has) {
+      if (!mounted) return;
+      setState(() {
+        _opsChecked = true;
+        _hasOps = has;
+        if (!_openingAllowed && _refType == 'openingBalance') {
+          _refType = 'adjustment';
+        }
+      });
+    });
+  }
 
   @override
   void dispose() {
@@ -4004,12 +4265,22 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
     super.dispose();
   }
 
+  String get _currency => widget.account.currency;
+
   @override
   Widget build(BuildContext context) {
     final isDark = context.isDark;
     final balColor = widget.currentBalance >= 0 ? AppColors.primary : AppColors.error;
+    final isCredit = _operation == 'credit';
+    final amount = _amountCtrl.decimal;
+    final after = amount == null
+        ? null
+        : widget.currentBalance + (isCredit ? 1 : -1) * amount.toDouble();
 
-    return AlertDialog(
+    return FormShortcuts(
+      onSubmit: _submit,
+      autofocus: false,
+      child: AlertDialog(
       title: Row(
         children: [
           const Icon(AppIcons.tune, color: AppColors.secondary),
@@ -4021,7 +4292,8 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
         key: _formKey,
         child: SizedBox(
           width: 440,
-          child: Column(
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -4044,8 +4316,11 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
                         Text('Текущий баланс',
                           style: TextStyle(fontSize: 11, color: isDark ? AppColors.darkTextSecondary : AppColors.lightTextSecondary)),
                         Text(
-                          '${widget.currentBalance.toStringAsFixed(2)} ${widget.account.currency}',
-                          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: balColor),
+                          MoneyFormat.formatDouble(widget.currentBalance, _currency),
+                          style: FormKitStyle.amount(context,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800,
+                              color: balColor),
                         ),
                       ],
                     ),
@@ -4064,7 +4339,7 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
                       label: 'Пополнение',
                       icon: AppIcons.add_circle_outline,
                       color: AppColors.income,
-                      selected: _operation == 'credit',
+                      selected: isCredit,
                       onTap: () => setState(() => _operation = 'credit'),
                     ),
                   ),
@@ -4074,7 +4349,7 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
                       label: 'Списание',
                       icon: AppIcons.remove_circle_outline,
                       color: AppColors.expense,
-                      selected: _operation == 'debit',
+                      selected: !isCredit,
                       onTap: () => setState(() => _operation = 'debit'),
                     ),
                   ),
@@ -4084,54 +4359,88 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
 
               // Reference type
               DropdownButtonFormField<String>(
-                key: ValueKey('ref-$_refType'),
+                key: ValueKey('ref-$_refType-$_openingAllowed'),
                 initialValue: _refType,
-                decoration: const InputDecoration(
-                  labelText: 'Причина',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.label_outline),
+                decoration: InputDecoration(
+                  labelText: 'Основание',
+                  border: const OutlineInputBorder(),
+                  prefixIcon: const Icon(AppIcons.label_outline),
+                  helperText: _openingAllowed
+                      ? null
+                      : (!_opsChecked
+                          ? 'Проверяем историю счёта…'
+                          : (_hasOps == null
+                              ? 'Не удалось проверить историю счёта — '
+                                  '«Начальный баланс» недоступен'
+                              : '«Начальный баланс» — только для счёта '
+                                  'без операций')),
+                  helperMaxLines: 2,
                 ),
-                items: const [
-                  DropdownMenuItem(value: 'adjustment', child: Text('Корректировка')),
-                  DropdownMenuItem(value: 'openingBalance', child: Text('Начальный баланс')),
+                items: [
+                  const DropdownMenuItem(value: 'adjustment', child: Text('Корректировка')),
+                  DropdownMenuItem(
+                    value: 'openingBalance',
+                    enabled: _openingAllowed,
+                    child: Text(
+                      'Начальный баланс',
+                      style: _openingAllowed
+                          ? null
+                          : TextStyle(color: Theme.of(context).disabledColor),
+                    ),
+                  ),
                 ],
                 onChanged: (v) => setState(() => _refType = v ?? 'adjustment'),
               ),
               const SizedBox(height: AppSpacing.md),
 
               // Amount
-              TextFormField(
+              MoneyField(
                 controller: _amountCtrl,
+                currency: _currency,
+                label: 'Сумма *',
                 autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: InputDecoration(
-                  labelText: 'Сумма (${widget.account.currency}) *',
-                  border: const OutlineInputBorder(),
-                  prefixIcon: Icon(
-                    _operation == 'credit' ? AppIcons.arrow_upward : AppIcons.arrow_downward,
-                    color: _operation == 'credit' ? AppColors.income : AppColors.expense,
+                onChanged: (_) => setState(() {}),
+              ),
+              if (after != null) ...[
+                const SizedBox(height: AppSpacing.xs),
+                Text(
+                  'Баланс станет: ${MoneyFormat.formatDouble(after, _currency)}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: after < 0
+                        ? FormKitStyle.negative(context)
+                        : (isDark
+                            ? AppColors.darkTextSecondary
+                            : AppColors.lightTextSecondary),
                   ),
                 ),
-                validator: (v) {
-                  if (v == null || v.trim().isEmpty) return 'Введите сумму';
-                  final parsed = double.tryParse(v.replaceAll(',', '.'));
-                  if (parsed == null || parsed <= 0) return 'Сумма должна быть > 0';
-                  return null;
-                },
-              ),
+              ],
               const SizedBox(height: AppSpacing.md),
 
-              // Description
-              TextFormField(
+              // F6: основание корректировки обязательно — попадает в журнал.
+              ReasonField(
                 controller: _descCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Описание (необязательно)',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(AppIcons.notes),
-                ),
-                maxLines: 2,
+                label: 'Причина корректировки *',
+                hint: 'Например: пересчёт кассы 12.03, излишек',
+                minLength: _minReason,
+                quickReasons: const [
+                  'Пересчёт кассы',
+                  'Ошибка ввода',
+                  'Инкассация',
+                  'Начальный остаток',
+                ],
               ),
+              if (_error != null) ...[
+                const SizedBox(height: AppSpacing.md),
+                FormErrorBanner(
+                  error: _error,
+                  title: 'Баланс не изменён',
+                  onDismiss: () => setState(() => _error = null),
+                ),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -4141,22 +4450,36 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
           onPressed: _loading ? null : _submit,
           icon: _loading
               ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-              : Icon(_operation == 'credit' ? AppIcons.add : AppIcons.remove),
-          label: Text(_operation == 'credit' ? 'Пополнить' : 'Списать'),
+              : Icon(isCredit ? AppIcons.add : AppIcons.remove),
+          label: Text(isCredit ? 'Пополнить' : 'Списать'),
           style: FilledButton.styleFrom(
-            backgroundColor: _operation == 'credit' ? AppColors.income : AppColors.expense,
+            backgroundColor: isCredit ? AppColors.income : AppColors.expense,
           ),
         ),
       ],
+      ),
     );
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _loading = true);
+    if (_loading) return;
+    if (!validateAppForm(_formKey)) return;
+    final amount = _amountCtrl.doubleValue;
+    if (amount == null || amount <= 0) return;
+    if (_refType == 'openingBalance' && !_openingAllowed) {
+      setState(() => _error = const HumanError(
+            message: '«Начальный баланс» можно провести только на счёт '
+                'без операций. Выберите «Корректировка».',
+            kind: HumanErrorKind.validation,
+          ));
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
 
     try {
-      final amount = double.parse(_amountCtrl.text.replaceAll(',', '.'));
       final creatorUid = context.read<AuthBloc>().state.user?.id ?? '';
       final ds = sl<LedgerRemoteDataSource>();
 
@@ -4164,12 +4487,10 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
         branchId: widget.branch.id,
         accountId: widget.account.id,
         amount: amount,
-        currency: widget.account.currency,
+        currency: _currency,
         type: _operation,
         referenceType: _refType,
-        description: _descCtrl.text.trim().isEmpty
-            ? (_refType == 'openingBalance' ? 'Начальный баланс' : 'Корректировка баланса')
-            : _descCtrl.text.trim(),
+        description: _descCtrl.text.trim(),
         createdBy: creatorUid,
       );
 
@@ -4177,11 +4498,7 @@ class _AdjustBalanceDialogState extends State<_AdjustBalanceDialog> {
       Navigator.of(context).pop();
       widget.onDone();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Ошибка: $e'), backgroundColor: Theme.of(context).colorScheme.error, behavior: SnackBarBehavior.floating),
-        );
-      }
+      if (mounted) setState(() => _error = e);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -4288,7 +4605,7 @@ class _AuditTabState extends State<_AuditTab> {
       setState(() => _loading = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Не удалось загрузить аудит: $e'),
+          content: Text('Не удалось загрузить аудит: ${humanizeError(e)}'),
           backgroundColor: Theme.of(context).colorScheme.error,
           behavior: SnackBarBehavior.floating,
         ),

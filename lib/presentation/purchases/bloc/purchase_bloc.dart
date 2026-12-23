@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:equatable/equatable.dart';
@@ -37,6 +39,10 @@ class PurchaseCreateRequested extends PurchaseEvent {
   final String currency;
   final List<Map<String, dynamic>> payments;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  /// Форма закрывается только по успеху.
+  final Completer<void>? completer;
+
   const PurchaseCreateRequested({
     required this.branchId,
     this.clientId,
@@ -46,6 +52,7 @@ class PurchaseCreateRequested extends PurchaseEvent {
     required this.totalAmount,
     required this.currency,
     required this.payments,
+    this.completer,
   });
 
   @override
@@ -60,12 +67,16 @@ class PurchaseUpdateRequested extends PurchaseEvent {
   final double? totalAmount;
   final List<Map<String, dynamic>>? payments;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  final Completer<void>? completer;
+
   const PurchaseUpdateRequested({
     required this.purchaseId,
     this.description,
     this.category,
     this.totalAmount,
     this.payments,
+    this.completer,
   });
 
   @override
@@ -76,9 +87,13 @@ class PurchaseDeleteRequested extends PurchaseEvent {
   final String purchaseId;
   final String? reason;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  final Completer<void>? completer;
+
   const PurchaseDeleteRequested({
     required this.purchaseId,
     this.reason,
+    this.completer,
   });
 
   @override
@@ -174,14 +189,22 @@ class PurchaseBloc extends Bloc<PurchaseEvent, PurchaseBlocState> {
       payments: event.payments,
     );
     result.fold(
-      (f) => emit(state.copyWith(
-        status: PurchaseBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (_) => emit(state.copyWith(
-        status: PurchaseBlocStatus.success,
-        successMessage: 'Покупка записана',
-      )),
+      (f) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.completeError(f);
+      },
+      (_) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.success,
+          successMessage: 'Покупка записана',
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.complete();
+      },
     );
   }
 
@@ -198,14 +221,22 @@ class PurchaseBloc extends Bloc<PurchaseEvent, PurchaseBlocState> {
       payments: event.payments,
     );
     result.fold(
-      (f) => emit(state.copyWith(
-        status: PurchaseBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (_) => emit(state.copyWith(
-        status: PurchaseBlocStatus.success,
-        successMessage: 'Покупка обновлена',
-      )),
+      (f) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.completeError(f);
+      },
+      (_) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.success,
+          successMessage: 'Покупка обновлена',
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.complete();
+      },
     );
   }
 
@@ -219,14 +250,22 @@ class PurchaseBloc extends Bloc<PurchaseEvent, PurchaseBlocState> {
       reason: event.reason,
     );
     result.fold(
-      (f) => emit(state.copyWith(
-        status: PurchaseBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (_) => emit(state.copyWith(
-        status: PurchaseBlocStatus.success,
-        successMessage: 'Покупка удалена',
-      )),
+      (f) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.completeError(f);
+      },
+      (_) {
+        emit(state.copyWith(
+          status: PurchaseBlocStatus.success,
+          successMessage: 'Покупка удалена',
+        ));
+        final c = event.completer;
+        if (c != null && !c.isCompleted) c.complete();
+      },
     );
   }
 }

@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import 'package:ethnocount/core/constants/app_branding.dart';
 import 'package:ethnocount/core/di/injection.dart';
 import 'package:ethnocount/core/routing/app_router.dart';
@@ -20,6 +22,38 @@ import 'package:ethnocount/presentation/settings/bloc/theme_cubit.dart';
 import 'package:ethnocount/presentation/settings/bloc/user_prefs_cubit.dart';
 import 'package:ethnocount/presentation/transfers/bloc/transfer_bloc.dart'
     show TransferBloc, TransferBlocState, TransferBlocStatus;
+
+/// Язык интерфейса. Все тексты приложения на русском, поэтому локаль
+/// фиксирована: календари, DatePicker/DateRangePicker (неделя с понедельника),
+/// TimePicker, тултипы и подписи Material/Cupertino — на русском независимо
+/// от языка ОС.
+const Locale kAppLocale = Locale('ru');
+
+/// Локали, для которых подключены переводы Material/Cupertino/Widgets
+/// (ru — основная; en и uz поддерживаются Flutter и оставлены под будущий
+/// переключатель языка).
+const List<Locale> kSupportedLocales = <Locale>[
+  Locale('ru'),
+  Locale('en'),
+  Locale('uz'),
+];
+
+/// Делегаты локализации фреймворка (Material + Cupertino + Widgets).
+const List<LocalizationsDelegate<dynamic>> kAppLocalizationsDelegates =
+    <LocalizationsDelegate<dynamic>>[
+      GlobalMaterialLocalizations.delegate,
+      GlobalCupertinoLocalizations.delegate,
+      GlobalWidgetsLocalizations.delegate,
+    ];
+
+/// Локаль по умолчанию для `intl` (`DateFormat`/`NumberFormat` без явной
+/// локали → русские названия месяцев и дней). Данные дат для 'ru'
+/// инициализирует `initializeDateFormatting('ru')` в main.dart, а
+/// GlobalMaterialLocalizations догружает их и сам. Суммы форматируются с
+/// явной локалью 'en_US' (formatNumberSpaced), поэтому формат денег не меняется.
+void applyAppIntlLocale() {
+  Intl.defaultLocale = kAppLocale.languageCode;
+}
 
 class EthnoCountApp extends StatelessWidget {
   const EthnoCountApp({super.key});
@@ -119,6 +153,7 @@ class _RootMaterialAppState extends State<_RootMaterialApp>
   @override
   void initState() {
     super.initState();
+    applyAppIntlLocale();
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -178,6 +213,9 @@ class _RootMaterialAppState extends State<_RootMaterialApp>
       theme: AppTheme.light,
       darkTheme: AppTheme.dark,
       themeMode: widget.themeMode,
+      locale: kAppLocale,
+      supportedLocales: kSupportedLocales,
+      localizationsDelegates: kAppLocalizationsDelegates,
       routerConfig: router,
       debugShowCheckedModeBanner: false,
       builder: (context, child) {

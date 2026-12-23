@@ -1,0 +1,44 @@
+# EthnoLogistics — RU-релей (VPS в российской AS: Timeweb Cloud, Yandex
+# Cloud, Selectel). Два релея у разных провайдеров, A-записи ru.<домен>
+# на оба. Установка — docs/deploy/README.md, раздел «RU-релеи».
+services:
+  haproxy:
+    image: haproxy:3.4.10-alpine
+    container_name: ethno-relay
+    restart: unless-stopped
+    # Сеть хоста: без docker-proxy и NAT, реальный IP клиента уходит в
+    # PROXY v2 без искажений. Root — только для bind :443 (см. haproxy.cfg).
+    network_mode: host
+    user: root
+    env_file: .env
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./sni.lst:/usr/local/etc/haproxy/sni.lst:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # Точка обзора из РФ (мониторы — deploy/kg-origin/monitoring/README.md).
+  uptime-kuma:
+    image: louislam/uptime-kuma:2.5.13
+    container_name: ethno-relay-kuma
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - uptime-kuma:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  uptime-kuma:

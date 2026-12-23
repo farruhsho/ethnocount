@@ -11,6 +11,8 @@ import 'package:ethnocount/core/utils/branch_access.dart';
 import 'package:ethnocount/data/datasources/remote/analytics_remote_ds.dart';
 import 'package:ethnocount/domain/entities/commission_profit.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/date_range_field.dart';
+import 'package:ethnocount/presentation/common/forms/form_error.dart';
 
 /// Период — пресет для быстрого выбора даты в фильтре карточки.
 enum CommissionProfitPeriod {
@@ -78,6 +80,9 @@ class CommissionProfitCard extends StatefulWidget {
 class _CommissionProfitCardState extends State<CommissionProfitCard> {
   final _ds = sl<AnalyticsRemoteDataSource>();
   CommissionProfitPeriod _period = CommissionProfitPeriod.month;
+
+  /// Произвольный период из календаря. Если задан — важнее чипа [_period].
+  DateRange? _custom;
   CommissionProfitReport? _report;
   bool _loading = true;
   String? _error;
@@ -91,7 +96,11 @@ class _CommissionProfitCardState extends State<CommissionProfitCard> {
   Future<void> _reload() async {
     final user = context.read<AuthBloc>().state.user;
     final allowed = accessibleBranchIds(user); // null = creator/director
-    final (start, end) = _period.range();
+    // Конец периода — не включая (полуинтервал [start, end)).
+    final custom = _custom;
+    final (start, end) = custom != null
+        ? (custom.from, custom.toExclusive)
+        : _period.range();
     setState(() {
       _loading = true;
       _error = null;
@@ -110,7 +119,7 @@ class _CommissionProfitCardState extends State<CommissionProfitCard> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = e.toString();
+        _error = humanizeError(e);
         _loading = false;
       });
     }
@@ -132,11 +141,29 @@ class _CommissionProfitCardState extends State<CommissionProfitCard> {
           _Header(onRefresh: _reload),
           const SizedBox(height: AppSpacing.md),
           _PeriodChips(
-            value: _period,
+            value: _custom == null ? _period : null,
             onChanged: (p) {
-              setState(() => _period = p);
+              setState(() {
+                _period = p;
+                _custom = null;
+              });
               _reload();
             },
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 340),
+              child: DateRangeField(
+                label: 'Свой период',
+                value: _custom,
+                onChanged: (r) {
+                  setState(() => _custom = r);
+                  _reload();
+                },
+              ),
+            ),
           ),
           const SizedBox(height: AppSpacing.lg),
           if (_loading)
@@ -231,7 +258,9 @@ class _Header extends StatelessWidget {
 
 class _PeriodChips extends StatelessWidget {
   const _PeriodChips({required this.value, required this.onChanged});
-  final CommissionProfitPeriod value;
+
+  /// `null` — выбран произвольный период (ни один чип не активен).
+  final CommissionProfitPeriod? value;
   final ValueChanged<CommissionProfitPeriod> onChanged;
   @override
   Widget build(BuildContext context) {

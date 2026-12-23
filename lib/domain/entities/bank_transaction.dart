@@ -9,6 +9,10 @@ class BankTransaction extends Equatable {
   /// Amount (always positive; use isCredit to determine direction).
   final double amount;
 
+  /// Буквенный ISO-код валюты строки выписки (`BankImportService
+  /// .normalizeCurrency`). Пустая строка — в выписке валюта не указана:
+  /// сервер (`import_bank_transactions`, миграция 094) возьмёт валюту
+  /// выбранного счёта.
   final String currency;
 
   /// Bank's description of the transaction.
@@ -26,7 +30,7 @@ class BankTransaction extends Equatable {
   const BankTransaction({
     required this.date,
     required this.amount,
-    this.currency = 'RUB',
+    this.currency = '',
     required this.description,
     required this.isCredit,
     this.counterpartyRaw,

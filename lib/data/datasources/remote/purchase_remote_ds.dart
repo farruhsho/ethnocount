@@ -70,7 +70,7 @@ class PurchaseRemoteDataSource {
     if (branchId != null) query = query.eq('branch_id', branchId);
     if (clientId != null) query = query.eq('client_id', clientId);
     if (startDate != null) query = query.gte('created_at', startDate.toIso8601String());
-    if (endDate != null) query = query.lte('created_at', endDate.toIso8601String());
+    if (endDate != null) query = query.lt('created_at', _nextDayStart(endDate).toIso8601String());
     final data = await query.order('created_at', ascending: false).limit(limit);
     return (data as List).map((m) => _mapPurchase(m)).toList();
   }
@@ -160,3 +160,11 @@ class PurchaseRemoteDataSource {
     );
   }
 }
+
+/// Конец периода «по дату включительно»: 00:00 дня, следующего за [endDate],
+/// в той же зоне, что и [endDate]. Фильтр `lt` по нему захватывает последний
+/// день целиком (раньше `lte <полночь>` его отрезал). День + 1 через
+/// конструктор — корректно на переходе на летнее время.
+DateTime _nextDayStart(DateTime endDate) => endDate.isUtc
+    ? DateTime.utc(endDate.year, endDate.month, endDate.day + 1)
+    : DateTime(endDate.year, endDate.month, endDate.day + 1);

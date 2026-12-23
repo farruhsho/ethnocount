@@ -1,0 +1,13 @@
+[Unit]
+Description=EthnoLogistics: проверка архива WAL и свежести бэкапа
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=ETHNO_BACKUP_ENV=/etc/ethno/backup.env
+ExecStart=/opt/supabase/docker/ethno/backup/check-archive.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=6h

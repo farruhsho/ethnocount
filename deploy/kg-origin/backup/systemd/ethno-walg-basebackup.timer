@@ -1,0 +1,10 @@
+[Unit]
+Description=EthnoLogistics: base backup WAL-G (расписание, время UTC; Бишкек = UTC+6)
+
+[Timer]
+OnCalendar=*-*-* 20:30:00 UTC
+Persistent=true
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target

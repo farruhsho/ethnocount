@@ -11,6 +11,7 @@ import 'package:ethnocount/domain/entities/user.dart';
 import 'package:ethnocount/domain/repositories/branch_repository.dart';
 import 'package:ethnocount/data/datasources/remote/user_remote_ds.dart';
 import 'package:ethnocount/presentation/auth/bloc/auth_bloc.dart';
+import 'package:ethnocount/presentation/common/forms/form_kit.dart';
 
 import 'package:ethnocount/core/icons/app_icons.dart';
 class UsersPage extends StatefulWidget {
@@ -541,7 +542,7 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
         _showError(context, result['error']?.toString() ?? 'Ошибка');
       }
     } catch (e) {
-      if (mounted) _showError(context, e.toString());
+      if (mounted) _showError(context, humanizeError(e));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -817,7 +818,7 @@ class _EditUserDialogState extends State<_EditUserDialog> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.toString()),
+            content: Text(humanizeError(e)),
             backgroundColor: Theme.of(context).colorScheme.error,
             behavior: SnackBarBehavior.floating,
           ),

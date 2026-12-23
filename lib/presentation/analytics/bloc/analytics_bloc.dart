@@ -1,6 +1,7 @@
 import 'package:equatable/equatable.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:ethnocount/data/datasources/remote/analytics_remote_ds.dart';
+import 'package:ethnocount/presentation/common/forms/form_error.dart';
 
 // ─── Events ───
 
@@ -339,8 +340,8 @@ String _humanizeAnalyticsError(Object e) {
         'проверьте интернет/VPN и нажмите «Повторить».';
   }
   if (s.contains('does not exist') || s.contains('42P01')) {
-    return 'Часть таблиц аналитики отсутствует в базе. Примените свежие '
-        'миграции через «supabase db push».';
+    return 'Часть отчётов аналитики пока недоступна на сервере. '
+        'Сообщите администратору.';
   }
-  return 'Не удалось загрузить аналитику: $s';
+  return 'Не удалось загрузить аналитику. ${humanizeError(e)}';
 }

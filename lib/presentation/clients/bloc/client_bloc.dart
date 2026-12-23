@@ -26,12 +26,17 @@ class ClientCreateRequested extends ClientEvent {
   final String currency;
   final String branchId;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  /// Форма закрывается только по успеху, не дожидаясь смены `status`.
+  final Completer<void>? completer;
+
   const ClientCreateRequested({
     required this.name,
     required this.phone,
     required this.country,
     required this.currency,
     required this.branchId,
+    this.completer,
   });
 
   @override
@@ -44,11 +49,15 @@ class ClientDepositRequested extends ClientEvent {
   final String? description;
   final String? currency;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  final Completer<void>? completer;
+
   const ClientDepositRequested({
     required this.clientId,
     required this.amount,
     this.description,
     this.currency,
+    this.completer,
   });
 
   @override
@@ -61,11 +70,15 @@ class ClientDebitRequested extends ClientEvent {
   final String? description;
   final String? currency;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  final Completer<void>? completer;
+
   const ClientDebitRequested({
     required this.clientId,
     required this.amount,
     this.description,
     this.currency,
+    this.completer,
   });
 
   @override
@@ -80,6 +93,9 @@ class ClientConvertRequested extends ClientEvent {
   final double rate;
   final String? description;
 
+  /// Необязательно: завершается после ответа сервера (ошибка — `Failure`).
+  final Completer<void>? completer;
+
   const ClientConvertRequested({
     required this.clientId,
     required this.fromCurrency,
@@ -87,6 +103,7 @@ class ClientConvertRequested extends ClientEvent {
     required this.amount,
     required this.rate,
     this.description,
+    this.completer,
   });
 
   @override
@@ -328,10 +345,13 @@ class ClientBloc extends Bloc<ClientEvent, ClientBlocState> {
       branchId: event.branchId,
     );
     await result.fold(
-      (f) async => emit(state.copyWith(
-        status: ClientBlocStatus.error,
-        errorMessage: f.message,
-      )),
+      (f) async {
+        emit(state.copyWith(
+          status: ClientBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        _fail(event.completer, f);
+      },
       (newId) async {
         // Немедленно добавляем созданного клиента в список, не дожидаясь
         // realtime-канала: при навигации BLoC и канал 'clients_changes'
@@ -351,6 +371,7 @@ class ClientBloc extends Bloc<ClientEvent, ClientBlocState> {
           successMessage: 'Клиент успешно создан',
           clients: newList,
         ));
+        _done(event.completer);
       },
     );
   }
@@ -373,13 +394,17 @@ class ClientBloc extends Bloc<ClientEvent, ClientBlocState> {
       currency: event.currency,
     );
     await result.fold(
-      (f) async => emit(state.copyWith(
-        status: ClientBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (_) async => _emitWithRefreshedBalance(
-        emit, event.clientId, 'Пополнение выполнено',
-      ),
+      (f) async {
+        emit(state.copyWith(
+          status: ClientBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        _fail(event.completer, f);
+      },
+      (_) async {
+        await _emitWithRefreshedBalance(emit, event.clientId, 'Пополнение выполнено');
+        _done(event.completer);
+      },
     );
   }
 
@@ -401,13 +426,17 @@ class ClientBloc extends Bloc<ClientEvent, ClientBlocState> {
       currency: event.currency,
     );
     await result.fold(
-      (f) async => emit(state.copyWith(
-        status: ClientBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (_) async => _emitWithRefreshedBalance(
-        emit, event.clientId, 'Списание выполнено',
-      ),
+      (f) async {
+        emit(state.copyWith(
+          status: ClientBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        _fail(event.completer, f);
+      },
+      (_) async {
+        await _emitWithRefreshedBalance(emit, event.clientId, 'Списание выполнено');
+        _done(event.completer);
+      },
     );
   }
 
@@ -431,16 +460,30 @@ class ClientBloc extends Bloc<ClientEvent, ClientBlocState> {
       description: event.description,
     );
     await result.fold(
-      (f) async => emit(state.copyWith(
-        status: ClientBlocStatus.error,
-        errorMessage: f.message,
-      )),
-      (r) async => _emitWithRefreshedBalance(
-        emit,
-        event.clientId,
-        'Конвертация ${r.fromCurrency} → ${r.toCurrency} выполнена',
-      ),
+      (f) async {
+        emit(state.copyWith(
+          status: ClientBlocStatus.error,
+          errorMessage: f.message,
+        ));
+        _fail(event.completer, f);
+      },
+      (r) async {
+        await _emitWithRefreshedBalance(
+          emit,
+          event.clientId,
+          'Конвертация ${r.fromCurrency} → ${r.toCurrency} выполнена',
+        );
+        _done(event.completer);
+      },
     );
+  }
+
+  static void _done(Completer<void>? c) {
+    if (c != null && !c.isCompleted) c.complete();
+  }
+
+  static void _fail(Completer<void>? c, Object error) {
+    if (c != null && !c.isCompleted) c.completeError(error);
   }
 
   /// F4 (AML/KYC) — НЕблокирующий предполётный скрин движения по

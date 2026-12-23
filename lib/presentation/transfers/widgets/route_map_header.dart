@@ -274,7 +274,7 @@ class _BranchCard extends StatelessWidget {
                 ),
               ),
               const Icon(
-                Icons.keyboard_arrow_down_rounded,
+                AppIcons.expand_more,
                 size: 18,
                 color: AppColors.darkTextTertiary,
               ),

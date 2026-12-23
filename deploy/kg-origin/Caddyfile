@@ -1,0 +1,171 @@
+# EthnoLogistics — origin в Кыргызстане (Caddy 2.11, образ caddy/Dockerfile).
+#
+# Same-origin: веб-приложение и API Supabase на одном хосте, поэтому
+#   * нет CORS и отдельного api.<домен>;
+#   * web-клиент берёт адрес сервера из Uri.base.origin
+#     (--dart-define=SUPABASE_URL=same-origin, lib/core/supabase/supabase_config.dart).
+#
+#   https://app.<домен>      :443  — прямые клиенты (КР, УЗ, КЗ, ТУР, ОАЭ, КНР)
+#   https://ru.<домен>       :8443 — через RU-релеи (HAProxy L4, PROXY v2)
+#   https://dl.<домен>       :443  — бинарники desktop/APK и их version.json
+#
+# Переменные окружения (docker-compose.override.yml → .env):
+#   DOMAIN, ACME_EMAIL, ACME_DNS_PROVIDER, ACME_DNS_TOKEN,
+#   RELAY_IPS (через пробел, CIDR), SUPABASE_GATEWAY (kong:8000).
+
+{
+	email {$ACME_EMAIL}
+
+	# DNS-01: ru.<домен> резолвится на релеи, HTTP-01 туда не дойдёт.
+	# Нужен образ Caddy с DNS-плагином (см. caddy/Dockerfile).
+	acme_dns {$ACME_DNS_PROVIDER} {$ACME_DNS_TOKEN}
+
+	# Только TCP. QUIC/HTTP3 в РФ режется ТСПУ, а релеи пробрасывают TCP.
+	servers {
+		protocols h1 h2
+	}
+
+	# Порт для релеев: сначала PROXY v2 (реальный IP клиента), затем TLS.
+	# Подключения не с адресов релеев отклоняются; файрвол хоста тоже
+	# должен пускать на 8443 только релеи (см. docs/deploy/README.md).
+	servers :8443 {
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				allow {$RELAY_IPS}
+				fallback_policy reject
+			}
+			tls
+		}
+		protocols h1 h2
+	}
+
+	# Логи доступа без тел и заголовков авторизации.
+	log {
+		output stdout
+		format json
+	}
+}
+
+# ── Общие правила для веб-приложения и API ─────────────────────────────
+(ethno_app) {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		# Flutter web (CanvasKit): wasm → 'wasm-unsafe-eval'; стили движок
+		# вставляет сам → 'unsafe-inline' для style. Внешних источников нет.
+		# api.ipify.org — пока клиент сам определяет IP сессии
+		# (user_session_remote_ds.dart); убрать, когда IP будет писать сервер.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://{host} https://api.ipify.org; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+		-Server
+		-X-Powered-By
+	}
+
+	# API Supabase (Kong из официального docker compose). Caddy сам
+	# выставляет X-Forwarded-For/-Proto/-Host; входящие от клиента
+	# X-Forwarded-* отбрасываются (доверенных прокси перед Caddy нет,
+	# реальный IP от релеев приходит через PROXY v2).
+	@supabase path /rest/v1/* /auth/v1/* /realtime/v1/* /storage/v1/* /functions/v1/*
+	handle @supabase {
+		reverse_proxy {$SUPABASE_GATEWAY:kong:8000} {
+			# Realtime (WebSocket) и потоковые ответы — без буферизации.
+			flush_interval -1
+			transport http {
+				dial_timeout 5s
+			}
+		}
+	}
+
+	# Файл-проба для детектора «заморозки 16 КБ» (monitoring/README.md).
+	handle_path /probe/* {
+		root * /srv/ethno/probe
+		header Cache-Control "no-store"
+		file_server
+	}
+
+	# ── Статика Flutter web (build/web после deploy/web/postbuild.sh) ──
+	# Studio, /pg (postgres-meta) и /analytics наружу не проксируются вовсе.
+	handle {
+		root * /srv/ethno/web
+
+		# Версионированное — вечный кэш: main.dart.js?v=<build>,
+		# canvaskit/<ревизия движка>/ (см. deploy/web/postbuild.sh).
+		@versioned path_regexp ^/canvaskit/[0-9a-f]{20,}/
+		header @versioned Cache-Control "public, max-age=31536000, immutable"
+		@mainjs {
+			path /main.dart.js /main.dart.mjs /main.dart.wasm
+			query v=*
+		}
+		header @mainjs Cache-Control "public, max-age=31536000, immutable"
+
+		# Всё остальное (index.html, version.json, flutter_bootstrap.js,
+		# boot.js, assets/, шрифты) — с обязательной перепроверкой ETag:
+		# новая версия видна сразу, повторная загрузка — ответы 304.
+		header ?Cache-Control "no-cache"
+
+		@wasm path *.wasm
+		header @wasm Content-Type "application/wasm"
+
+		# SPA: неизвестный путь → index.html (go_router). Кроме каталогов
+		# ресурсов: отсутствующий запасной шрифт или ассет должен давать 404,
+		# а не HTML (движок иначе пытается разобрать index.html как шрифт).
+		@spa {
+			not path /assets/* /fallback-fonts/* /canvaskit/* /icons/*
+			not file
+		}
+		rewrite @spa /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+}
+
+# ── Прямые клиенты ─────────────────────────────────────────────────────
+app.{$DOMAIN} {
+	import ethno_app
+}
+
+# ru.<домен> по :443 — на случай, если DNS временно смотрит прямо на origin
+# (переключение при отказе релеев, см. runbook).
+ru.{$DOMAIN} {
+	import ethno_app
+}
+
+# ── Через RU-релеи (PROXY v2 на :8443) ─────────────────────────────────
+ru.{$DOMAIN}:8443, app.{$DOMAIN}:8443 {
+	import ethno_app
+}
+
+# ── Дистрибутивы desktop/Android ───────────────────────────────────────
+dl.{$DOMAIN}, dl.{$DOMAIN}:8443 {
+	encode zstd gzip
+	root * /srv/ethno/dl
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	@binaries path *.apk *.exe *.msix *.zip *.dmg *.AppImage *.deb *.tar.gz *.sig
+	header @binaries {
+		Content-Disposition "attachment"
+		Cache-Control "public, max-age=86400"
+	}
+	@meta path / /index.html /version.json /appcast.xml
+	header @meta Cache-Control "no-cache"
+
+	# Файл для проверки «заморозки 16 КБ» (Uptime Kuma, monitoring/README.md).
+	handle_path /probe/* {
+		root * /srv/ethno/probe
+		header Cache-Control "no-store"
+		file_server
+	}
+
+	file_server
+}

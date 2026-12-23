@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <!-- Знак EthnoLogistics: две встречные стрелки (перевод между филиалами).
+       Геометрия совпадает с lib/presentation/splash/brand_mark.dart,
+       web/index.html и assets/icons/splash_mark*.png. -->
+  <rect x="0" y="0" width="96" height="96" rx="24" fill="#2A3352"/>
+  <rect x="1.5" y="1.5" width="93" height="93" rx="22.5" fill="#1A2138"/>
+  <g fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M26 37H66M56 27L66 37L56 47" stroke="#00D1A0"/>
+    <path d="M70 59H30M40 49L30 59L40 69" stroke="#4C7CF5"/>
+  </g>
+</svg>

@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'package:ethnocount/core/constants/app_colors.dart';
-import 'package:ethnocount/core/extensions/number_x.dart';
 import 'package:ethnocount/core/icons/app_icons.dart';
-import 'package:ethnocount/core/utils/decimal_input_formatter.dart';
+import 'package:ethnocount/core/money/money.dart';
+import 'package:ethnocount/presentation/common/forms/money_input_formatter.dart';
 
 /// "Hero amount" block from the `transfer-create-desktop` reference.
 ///
@@ -153,7 +153,10 @@ class _SendingColumn extends StatelessWidget {
           controller: amountController,
           onChanged: onChanged,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          inputFormatters: [DecimalInputFormatter()],
+          // Разряды на лету, «,» → «.», точность — по валюте счёта.
+          inputFormatters: [
+            MoneyInputFormatter(maxFractionDigits: CurrencyCatalog.minorUnits(fromCurrency)),
+          ],
           style: GoogleFonts.jetBrainsMono(
             fontSize: 56,
             fontWeight: FontWeight.w800,
@@ -218,7 +221,7 @@ class _SendingColumn extends StatelessWidget {
                     size: 13, color: AppColors.error),
                 const SizedBox(width: 6),
                 Text(
-                  'Недостаточно: доступно ${balance.formatCurrencyNoDecimals()} $fromCurrency',
+                  'Недостаточно: доступно ${MoneyFormat.formatDouble(balance, fromCurrency, exact: true)}',
                   style: GoogleFonts.inter(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
@@ -280,7 +283,7 @@ class _ReceivingColumn extends StatelessWidget {
                   ? Alignment.centerRight
                   : Alignment.centerLeft,
               child: Text(
-                hasReceived ? received.formatCurrencyNoDecimals() : '—',
+                hasReceived ? MoneyFormat.formatDouble(received, toCurrency, withCode: false) : '—',
                 style: GoogleFonts.jetBrainsMono(
                   fontSize: 48,
                   fontWeight: FontWeight.w800,
@@ -478,7 +481,7 @@ class _CurrencyPicker extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 3),
-              const Icon(Icons.keyboard_arrow_down_rounded,
+              const Icon(AppIcons.expand_more,
                   size: 14, color: AppColors.primary),
             ],
           ),
@@ -510,14 +513,12 @@ class _RateStrip extends StatelessWidget {
   final double balance;
   final bool insufficient;
 
+  /// Курс всегда в нотации «1 сильная = X слабой» (как в RateField),
+  /// а не множитель 0.00724…
   String _fmtRate() {
-    if (fromCurrency == toCurrency) return '1.000000';
-    if (rate <= 0) return '—';
-    if (rate < 1) return '1 $fromCurrency = ${rate.toStringAsFixed(6)} $toCurrency';
-    if (rate >= 1000) {
-      return '1 $fromCurrency = ${rate.toStringAsFixed(0)} $toCurrency';
-    }
-    return '1 $fromCurrency = ${rate.toStringAsFixed(rate == rate.roundToDouble() ? 0 : 4)} $toCurrency';
+    if (fromCurrency == toCurrency) return 'без конвертации';
+    if (!rate.isFinite || rate <= 0) return '—';
+    return Rate.fromMultiplierDouble(from: fromCurrency, to: toCurrency, multiplier: rate).label;
   }
 
   @override
@@ -531,13 +532,13 @@ class _RateStrip extends StatelessWidget {
       ),
       _Tile(
         label: commissionLabel,
-        value: '${commission.formatCurrency()} $commissionCurrency',
+        value: MoneyFormat.formatDouble(commission, commissionCurrency, exact: true),
         mono: true,
       ),
       _Tile(
         label: 'Списание со счёта',
-        value: '${totalDebit.formatCurrencyNoDecimals()} $fromCurrency',
-        sub: 'из ${balance.formatCurrencyNoDecimals()}',
+        value: MoneyFormat.formatDouble(totalDebit, fromCurrency, exact: true),
+        sub: 'из ${MoneyFormat.formatDouble(balance, fromCurrency, exact: true)}',
         mono: true,
         danger: insufficient,
       ),

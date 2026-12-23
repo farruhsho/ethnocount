@@ -1,0 +1,28 @@
+# Нативный сплэш EthnoLogistics (Android, iOS). Генерация:
+#   dart run flutter_native_splash:create
+# Источник знака: assets/icons/ethno_mark.svg (та же геометрия, что в
+# web/index.html и lib/presentation/splash/brand_mark.dart).
+#
+# Размеры. flutter_native_splash считает исходный PNG плотностью @4x
+# (xxxhdpi на Android, LaunchImage @1x = 1/4 на iOS), поэтому знак 96 dp
+# = 384 px. Так нативный знак совпадает по размеру и месту со знаком
+# во Flutter SplashPage и в HTML-лоадере — стык без «прыжка».
+flutter_native_splash:
+  # Всегда тёмный брендовый фон (dark-fintech), без светлого варианта:
+  # до первого кадра тема пользователя ещё неизвестна.
+  color: "#0A0E17"
+  image: assets/icons/splash_mark.png
+  android_gravity: center
+  ios_content_mode: center
+  fullscreen: false
+
+  # Android 12+: системный SplashScreen API. Иконка 288 dp (1152 px @4x),
+  # видимая область — круг Ø192 dp; знак 96 dp целиком внутри круга.
+  # icon_background_color не задаём: фон иконки совпал бы с фоном экрана.
+  android_12:
+    color: "#0A0E17"
+    image: assets/icons/splash_mark_a12.png
+
+  # В вебе свой лоадер (web/index.html + web/flutter_bootstrap.js):
+  # пакет переписывает index.html, поэтому web-генерацию отключаем.
+  web: false

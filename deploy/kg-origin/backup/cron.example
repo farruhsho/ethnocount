@@ -1,0 +1,9 @@
+# Альтернатива systemd-таймерам (crontab -e от root). Время — UTC
+# (02:30, 03:00, 03:40 по Бишкеку). Логи — в /var/log/ethno-backup.log.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ETHNO_BACKUP_ENV=/etc/ethno/backup.env
+30 20 * * * /opt/supabase/docker/ethno/backup/walg-basebackup.sh >> /var/log/ethno-backup.log 2>&1
+0 21 * * *  /opt/supabase/docker/ethno/backup/pgdump.sh         >> /var/log/ethno-backup.log 2>&1
+40 21 * * * /opt/supabase/docker/ethno/backup/restic.sh         >> /var/log/ethno-backup.log 2>&1
+*/5 * * * * /opt/supabase/docker/ethno/backup/check-archive.sh  >> /var/log/ethno-backup.log 2>&1

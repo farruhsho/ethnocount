@@ -1,0 +1,70 @@
+name: DB tests
+
+# Проверки базы данных Supabase:
+#   1. migration-names — имена миграций (NNN_snake_case.sql, без part*.sql,
+#      без повторов номера). Быстро, без Docker.
+#   2. pgtap — поднимает локальный Supabase из supabase/migrations
+#      (`supabase start`) и прогоняет pgTAP-тесты supabase/tests/*.test.sql
+#      (`supabase test db`): RLS по филиалам, права денежных RPC, anon-lockdown,
+#      запрет прямой записи денег, неизменяемость аудита.
+# Сделайте оба job'а required-check'ами в branch protection для main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/**'
+      - '.github/workflows/db-tests.yml'
+  pull_request:
+    paths:
+      - 'supabase/**'
+      - '.github/workflows/db-tests.yml'
+
+concurrency:
+  group: db-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check migration file names
+        run: sh supabase/tests/check_migration_names.sh supabase/migrations
+
+  pgtap:
+    needs: migration-names
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Мажорная версия Postgres локального стенда. Держите равной версии
+      # боевого проекта (Dashboard → Settings → Infrastructure).
+      PG_MAJOR_VERSION: '15'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      # В репозитории нет supabase/config.toml (logic.md C7). Для CI хватает
+      # минимального конфига: остальные параметры CLI берёт по умолчанию.
+      - name: Ensure supabase/config.toml
+        run: |
+          if [ ! -f supabase/config.toml ]; then
+            printf 'project_id = "ethnocount-ci"\n\n[db]\nmajor_version = %s\n\n[db.seed]\nenabled = false\n' \
+              "$PG_MAJOR_VERSION" > supabase/config.toml
+            echo "Создан временный supabase/config.toml:"
+            cat supabase/config.toml
+          fi
+
+      - name: Start local Supabase (applies supabase/migrations)
+        run: supabase start -x studio,imgproxy,edge-runtime,logflare,vector
+
+      - name: Run pgTAP tests
+        run: supabase test db
+
+      - name: Stop local Supabase
+        if: always()
+        run: supabase stop --no-backup
